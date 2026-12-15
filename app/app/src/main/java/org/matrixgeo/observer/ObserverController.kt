@@ -66,7 +66,13 @@ class ObserverController(private val app: GeoApp) {
             }
         }
         app.scope.launch {
-            app.matrix.peerBeacon.collect { info -> if (info != null) onBeaconInfo(info) }
+            app.matrix.peerBeacon.collect { info ->
+                if (info == null) return@collect
+                // beacon_info тоже приходит по push (своё правило), но в поток событий
+                // не попадает: без этой отметки он сошёл бы за пропущенную точку.
+                info.eventId?.let { id -> synchronized(gapLock) { seen[id] = Unit } }
+                onBeaconInfo(info)
+            }
         }
     }
 

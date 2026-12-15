@@ -62,16 +62,24 @@ class MotionPolicy(
         // Точка грубее этого порога не сдвигает окно стоянки и не отправляется, если
         // недавно ушла точка лучше.
         val maxAccuracyM: Double = 150.0,
+        // Вне очереди (команда, контрольная точка) уходит первая точка не грубее
+        // этого порога, а если такой нет, лучшая за forcedSettleMs после первой.
+        // Первые точки после включения GPS самые грубые.
+        val forcedGoodAccuracyM: Double = 30.0,
+        val forcedSettleMs: Long = 10_000,
     )
 
-    data class Decision(val send: Boolean, val modeChanged: Boolean)
+    /** sendFix: какую точку отправить, она может быть из ранее пришедших. */
+    data class Decision(val send: Boolean, val modeChanged: Boolean, val sendFix: Fix? = null)
 
     var mode: Mode = Mode.MOVING
         private set
 
     private var anchor: Fix? = null
     private var lastSent: Fix? = null
-    private var forceNext = false
+    private var forced = false
+    private var forcedBest: Fix? = null
+    private var forcedFirstTs = 0L
 
     fun request(): LocationRequestSpec = when {
         strategy == Strategy.CONTINUOUS ->
@@ -82,9 +90,23 @@ class MotionPolicy(
             LocationRequestSpec(cfg.passiveIntervalMs, cfg.passiveIntervalMs, highAccuracy = false, passive = true)
     }
 
-    /** Следующая точка уйдёт без проверок: так отвечает команда "точку сейчас". */
+    /** Ближайшая хорошая точка уйдёт без проверок: так отвечает команда "точку сейчас". */
     fun forceNext() {
-        forceNext = true
+        forced = true
+        forcedBest = null
+    }
+
+    /**
+     * Окно точного запроса закончилось. Если вне очереди ещё ничего не ушло,
+     * возвращает лучшую точку окна, её надо отправить.
+     */
+    fun endForced(): Fix? {
+        if (!forced) return null
+        forced = false
+        val best = forcedBest ?: return null
+        forcedBest = null
+        lastSent = best
+        return best
     }
 
     /** Отправка, сделанная мимо onFix (например, после перезапуска службы). */
@@ -95,17 +117,32 @@ class MotionPolicy(
     fun onFix(fix: Fix): Decision {
         if (strategy == Strategy.CONTINUOUS) {
             lastSent = fix
-            forceNext = false
-            return Decision(send = true, modeChanged = false)
+            forced = false
+            return Decision(send = true, modeChanged = false, sendFix = fix)
         }
         val modeChanged = updateMode(fix)
-        val send = forceNext || modeChanged || shouldSend(fix)
-        if (send) {
-            lastSent = fix
-            forceNext = false
-        }
-        return Decision(send, modeChanged)
+        if (forced) return onForcedFix(fix, modeChanged)
+        val send = modeChanged || shouldSend(fix)
+        if (send) lastSent = fix
+        return Decision(send, modeChanged, fix)
     }
+
+    private fun onForcedFix(fix: Fix, modeChanged: Boolean): Decision {
+        val best = forcedBest
+        if (best == null) forcedFirstTs = fix.ts
+        if (best == null || accuracyOf(fix) < accuracyOf(best)) forcedBest = fix
+        val settled = modeChanged ||
+            accuracyOf(fix) <= cfg.forcedGoodAccuracyM ||
+            fix.ts - forcedFirstTs >= cfg.forcedSettleMs
+        if (!settled) return Decision(send = false, modeChanged = false)
+        val out = if (modeChanged) fix else forcedBest!!
+        forced = false
+        forcedBest = null
+        lastSent = out
+        return Decision(send = true, modeChanged = modeChanged, sendFix = out)
+    }
+
+    private fun accuracyOf(f: Fix) = f.point.accuracyM ?: Double.MAX_VALUE
 
     private fun updateMode(fix: Fix): Boolean {
         val acc = fix.point.accuracyM ?: 0.0

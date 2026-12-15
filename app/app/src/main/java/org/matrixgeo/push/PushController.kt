@@ -20,6 +20,7 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import org.matrixgeo.GeoApp
 import org.matrixgeo.matrix.MatrixSession
+import org.matrixgeo.matrix.Role
 import org.matrixgeo.matrix.Profile
 import org.unifiedpush.android.connector.FailedReason
 import org.unifiedpush.android.connector.UnifiedPush
@@ -192,6 +193,13 @@ class PushController(private val app: GeoApp) {
             prefs.edit().putString("pusher_for", key(p)).putString("gateway", gateway).apply()
             _state.update { it.copy(pusherFor = key(p), gateway = gateway, error = null) }
             Log.i(TAG, "pusher зарегистрирован, шлюз $gateway")
+            if (p.role == Role.OBSERVER) {
+                try {
+                    app.matrix.ensureBeaconInfoPushRule()
+                } catch (e: Exception) {
+                    Log.w(TAG, "правило push для beacon_info не задано", e)
+                }
+            }
         } catch (e: Exception) {
             Log.w(TAG, "pusher не зарегистрирован", e)
             _state.update { it.copy(error = "Pusher не зарегистрирован: ${e.message}") }

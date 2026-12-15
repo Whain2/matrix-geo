@@ -95,6 +95,40 @@ class MotionPolicyTest {
     }
 
     @Test
+    fun forcedWaitsForAccurateFix() {
+        val p = MotionPolicy()
+        p.onFix(fix(0.0, 0))
+        p.forceNext()
+        assertFalse(p.onFix(fix(0.0, 1_000, acc = 80.0)).send)
+        assertFalse(p.onFix(fix(0.0, 3_000, acc = 50.0)).send)
+        val d = p.onFix(fix(0.0, 5_000, acc = 20.0))
+        assertTrue(d.send)
+        assertEquals(5_000L, d.sendFix!!.ts)
+    }
+
+    @Test
+    fun forcedSendsBestFixAfterSettleTime() {
+        val p = MotionPolicy()
+        p.onFix(fix(0.0, 0))
+        p.forceNext()
+        assertFalse(p.onFix(fix(0.0, 1_000, acc = 80.0)).send)
+        assertFalse(p.onFix(fix(0.0, 6_000, acc = 60.0)).send)
+        val d = p.onFix(fix(0.0, 11_000, acc = 90.0))
+        assertTrue(d.send)
+        assertEquals(6_000L, d.sendFix!!.ts)
+    }
+
+    @Test
+    fun endForcedReturnsBestFixOnce() {
+        val p = MotionPolicy()
+        p.onFix(fix(0.0, 0))
+        p.forceNext()
+        p.onFix(fix(0.0, 1_000, acc = 80.0))
+        assertEquals(1_000L, p.endForced()!!.ts)
+        assertEquals(null, p.endForced())
+    }
+
+    @Test
     fun coarseFixIsSkippedWhileGoodOneIsFresh() {
         val p = MotionPolicy()
         p.onFix(fix(0.0, 0, acc = 5.0))

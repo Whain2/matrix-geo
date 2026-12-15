@@ -106,6 +106,9 @@ class ShareService : Service() {
     @Volatile
     private var lastQueuedAt = 0L
 
+    @Volatile
+    private var activeRec: ShareRecord? = null
+
     private val motionSensor by lazy {
         getSystemService(SensorManager::class.java).getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION)
     }
@@ -242,6 +245,7 @@ class ShareService : Service() {
     }
 
     private fun run(rec: ShareRecord) {
+        activeRec = rec
         policy = MotionPolicy(rec.strategy)
         spec.value = policy.request()
         _status.value = ShareStatus(
@@ -331,12 +335,14 @@ class ShareService : Service() {
             updateMotionTrigger()
         }
         _status.update { it.copy(lastFix = fix, mode = policy.mode) }
-        if (decision.send) {
-            lastQueuedAt = now
-            app.db.enqueue(rec.roomId, rec.beaconId, fix)
-            _status.update { it.copy(queued = app.db.outboxCount()) }
-            trigger.trySend(Unit)
-        }
+        if (decision.send) enqueue(rec, decision.sendFix ?: fix)
+    }
+
+    private fun enqueue(rec: ShareRecord, fix: Fix) {
+        lastQueuedAt = System.currentTimeMillis()
+        app.db.enqueue(rec.roomId, rec.beaconId, fix)
+        _status.update { it.copy(queued = app.db.outboxCount()) }
+        trigger.trySend(Unit)
     }
 
     /** Команда "точку сейчас": одна точка с высокой точностью вне очереди политики. */
@@ -360,6 +366,9 @@ class ShareService : Service() {
         burstJob = scope.launch {
             try {
                 delay(windowMs)
+                val left = synchronized(this@ShareService) { policy.endForced() }
+                val rec = activeRec
+                if (left != null && rec != null) enqueue(rec, left)
                 spec.value = policy.request()
                 updateMotionTrigger()
             } finally {

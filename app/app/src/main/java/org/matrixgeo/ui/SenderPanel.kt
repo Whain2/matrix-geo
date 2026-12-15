@@ -101,7 +101,7 @@ private fun statusText(s: ShareStatus): String = buildString {
     val mode = when {
         s.strategy == Strategy.CONTINUOUS -> "опрос раз в 5 с"
         s.mode == Mode.MOVING -> "движение (опрос раз в 10 с)"
-        s.mode == Mode.STATIONARY -> "стоянка (опрос раз в 2 мин)"
+        s.mode == Mode.STATIONARY -> "стоянка (GPS выключен, контрольная точка раз в 5-9 мин)"
         else -> "запуск"
     }
     appendLine("Режим: $mode")

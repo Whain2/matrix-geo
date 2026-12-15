@@ -23,6 +23,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import org.matrix.rustcomponents.sdk.Action
 import org.matrix.rustcomponents.sdk.AuthData
 import org.matrix.rustcomponents.sdk.AuthDataPasswordDetails
 import org.matrix.rustcomponents.sdk.Client
@@ -48,6 +49,8 @@ import org.matrix.rustcomponents.sdk.SlidingSyncVersion
 import org.matrix.rustcomponents.sdk.SlidingSyncVersionBuilder
 import org.matrix.rustcomponents.sdk.SqliteStoreBuilder
 import org.matrix.rustcomponents.sdk.SyncSettingsV2
+import org.matrix.rustcomponents.sdk.PushCondition
+import org.matrix.rustcomponents.sdk.RuleKind
 import org.matrix.rustcomponents.sdk.TaskHandle
 import org.matrix.rustcomponents.sdk.VerificationState
 import uniffi.matrix_sdk_base.EncryptionState
@@ -403,6 +406,22 @@ class MatrixSession(
         }
     }
 
+    /**
+     * Правило push для beacon_info. Начало и конец трансляции идут открытым событием
+     * состояния, а стандартные правила Synapse в комнате на двоих присылают push
+     * только на сообщения и зашифрованные события: без своего правила наблюдатель
+     * в фоне не узнал бы, что трансляция закончилась.
+     */
+    suspend fun ensureBeaconInfoPushRule() {
+        val c = client ?: error("нет сессии")
+        c.getNotificationSettings().setCustomPushRule(
+            ruleId = "org.matrixgeo.beacon_info",
+            ruleKind = RuleKind.Override,
+            actions = listOf(Action.Notify),
+            conditions = listOf(PushCondition.EventMatch(key = "type", pattern = Beacon.INFO_TYPE)),
+        )
+    }
+
     /** Команда собеседнику, шифруется как любое событие комнаты. */
     suspend fun sendCommand(action: String, since: Long? = null): String {
         val c = client ?: error("нет сессии")
@@ -647,7 +666,7 @@ class MatrixSession(
             MessageLikeEventType.RoomMessage,
             messageLikeEventTypeFromString(Beacon.TRACK_TYPE),
             messageLikeEventTypeFromString(Beacon.COMMAND_TYPE),
-        )
+        ) + VERIFICATION_TYPES
         subscriptions = room.use { r ->
             types.map { t -> r.subscribeToMessageLikeEvents(t, Listener()) }
         }
@@ -682,6 +701,7 @@ class MatrixSession(
     private fun typeOf(e: RoomMessageLikeEvent, content: JSONObject): String = when (e.eventType) {
         MessageLikeEventType.Beacon -> Beacon.BEACON_TYPE
         MessageLikeEventType.RoomMessage -> "m.room.message"
+        in VERIFICATION_TYPES -> "m.key.verification"
         else -> when {
             content.has("points") -> Beacon.TRACK_TYPE
             content.has("action") -> Beacon.COMMAND_TYPE
@@ -723,6 +743,19 @@ class MatrixSession(
     }
 
     private companion object {
+        // Сверка с другим пользователем идёт зашифрованными событиями комнаты, и по
+        // ним приходит push. Подписка нужна, чтобы наблюдатель отметил их как
+        // полученные и не принял за пропущенные точки.
+        val VERIFICATION_TYPES = listOf(
+            MessageLikeEventType.KeyVerificationReady,
+            MessageLikeEventType.KeyVerificationStart,
+            MessageLikeEventType.KeyVerificationCancel,
+            MessageLikeEventType.KeyVerificationAccept,
+            MessageLikeEventType.KeyVerificationKey,
+            MessageLikeEventType.KeyVerificationMac,
+            MessageLikeEventType.KeyVerificationDone,
+        )
+
         const val TAG = "MatrixSession"
         const val SYNC_TIMEOUT_MS = 30_000L
         const val MIN_BACKOFF_MS = 1_000L
