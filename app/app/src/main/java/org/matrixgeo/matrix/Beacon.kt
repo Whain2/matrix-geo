@@ -23,6 +23,9 @@ object Beacon {
 
     const val CMD_LOCATE_NOW = "locate_now"
 
+    // Повторить отправленный трек новее since: наблюдатель пропустил события.
+    const val CMD_SEND_TRACK = "send_track"
+
     // Предел размера события в Matrix 64 КиБ, точка в пачке занимает около 80 байт.
     const val TRACK_MAX_POINTS = 300
 
@@ -56,8 +59,8 @@ object Beacon {
             .put("points", points)
     }
 
-    fun commandContent(action: String, requestId: String): JSONObject =
-        JSONObject().put("action", action).put("request_id", requestId)
+    fun commandContent(action: String, requestId: String, since: Long? = null): JSONObject =
+        JSONObject().put("action", action).put("request_id", requestId).apply { if (since != null) put("since", since) }
 
     data class Info(
         val eventId: String?,
@@ -121,7 +124,7 @@ object Beacon {
         return Parsed(relatesTo(c), fixes)
     }
 
-    data class Command(val action: String, val requestId: String)
+    data class Command(val action: String, val requestId: String, val since: Long? = null)
 
     fun parseCommand(json: String): Command? {
         val c = try {
@@ -130,7 +133,7 @@ object Beacon {
             return null
         }
         val action = c.optString("action").takeIf { it.isNotEmpty() } ?: return null
-        return Command(action, c.optString("request_id"))
+        return Command(action, c.optString("request_id"), c.optLong("since", -1).takeIf { it >= 0 })
     }
 
     private fun relatesTo(c: JSONObject): String? =

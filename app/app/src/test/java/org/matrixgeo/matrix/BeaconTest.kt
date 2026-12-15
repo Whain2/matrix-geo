@@ -42,6 +42,14 @@ class BeaconTest {
     }
 
     @Test
+    fun sendTrackCommandKeepsSince() {
+        val cmd = Beacon.parseCommand(Beacon.commandContent(Beacon.CMD_SEND_TRACK, "r2", since = 1_734_000_000_000).toString())!!
+        assertEquals(Beacon.CMD_SEND_TRACK, cmd.action)
+        assertEquals(1_734_000_000_000, cmd.since)
+        assertNull(Beacon.parseCommand(Beacon.commandContent(Beacon.CMD_LOCATE_NOW, "r3").toString())!!.since)
+    }
+
+    @Test
     fun commandRoundTrip() {
         val cmd = Beacon.parseCommand(Beacon.commandContent(Beacon.CMD_LOCATE_NOW, "r1").toString())!!
         assertEquals(Beacon.CMD_LOCATE_NOW, cmd.action)

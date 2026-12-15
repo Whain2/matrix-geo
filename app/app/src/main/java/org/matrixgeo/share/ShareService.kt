@@ -1,5 +1,6 @@
 package org.matrixgeo.share
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,11 +9,16 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.hardware.Sensor
+import android.hardware.SensorManager
+import android.hardware.TriggerEvent
+import android.hardware.TriggerEventListener
 import android.location.Location
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -92,6 +98,20 @@ class ShareService : Service() {
     private var policy = MotionPolicy()
     private var burstJob: Job? = null
     private lateinit var wakeLock: PowerManager.WakeLock
+
+    // Отдельный от отправки: wake lock без счёта ссылок, и отправка, закончив, сняла
+    // бы его посреди окна точного запроса.
+    private lateinit var burstLock: PowerManager.WakeLock
+
+    @Volatile
+    private var lastQueuedAt = 0L
+
+    private val motionSensor by lazy {
+        getSystemService(SensorManager::class.java).getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION)
+    }
+
+    @Volatile
+    private var motionArmed = false
     private var netCallback: ConnectivityManager.NetworkCallback? = null
     private var lastNotified: ShareStatus? = null
 
@@ -103,6 +123,9 @@ class ShareService : Service() {
         createChannel(this)
         wakeLock = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "matrixgeo:share")
+            .apply { setReferenceCounted(false) }
+        burstLock = getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "matrixgeo:burst")
             .apply { setReferenceCounted(false) }
         scope.launch {
             status.collect { s -> updateNotification(s) }
@@ -122,6 +145,7 @@ class ShareService : Service() {
                 scope.launch { begin(duration, strategy) }
             }
             ACTION_STOP -> scope.launch { end(sendStop = true) }
+            ACTION_HEARTBEAT -> scope.launch { heartbeat() }
             // null приходит при перезапуске после убийства процесса (START_STICKY).
             else -> scope.launch { resume() }
         }
@@ -133,6 +157,7 @@ class ShareService : Service() {
         netCallback = null
         app.matrix.holdSync(SYNC_HOLDER, false)
         if (wakeLock.isHeld) wakeLock.release()
+        if (burstLock.isHeld) burstLock.release()
         scope.cancel()
         super.onDestroy()
     }
@@ -208,6 +233,9 @@ class ShareService : Service() {
     }
 
     private fun shutdown() {
+        getSystemService(AlarmManager::class.java).cancel(heartbeatIntent())
+        motionSensor?.let { getSystemService(SensorManager::class.java).cancelTriggerSensor(motionListener, it) }
+        motionArmed = false
         app.matrix.holdSync(SYNC_HOLDER, false)
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -228,6 +256,7 @@ class ShareService : Service() {
             launch { locationLoop(rec) }
             launch { outboxLoop() }
             launch { commandLoop() }
+            scheduleHeartbeat()
             launch {
                 app.push.registered.collect { registered -> app.matrix.holdSync(SYNC_HOLDER, !registered) }
             }
@@ -253,7 +282,8 @@ class ShareService : Service() {
                 _status.update { it.copy(source = src.name) }
                 try {
                     coroutineScope {
-                        val watchdog = if (src !== platform && !sourceAnswered) {
+                        // На пассивном запросе точек может не быть часами, молчание там не отказ.
+                        val watchdog = if (src !== platform && !sourceAnswered && !s.passive) {
                             launch {
                                 delay(FIRST_FIX_TIMEOUT_MS)
                                 throw IllegalStateException("нет ни одной точки за ${FIRST_FIX_TIMEOUT_MS / 1000} с")
@@ -298,9 +328,11 @@ class ShareService : Service() {
         if (decision.modeChanged || (decision.send && burstJob?.isActive == true)) {
             burstJob?.cancel()
             spec.value = policy.request()
+            updateMotionTrigger()
         }
         _status.update { it.copy(lastFix = fix, mode = policy.mode) }
         if (decision.send) {
+            lastQueuedAt = now
             app.db.enqueue(rec.roomId, rec.beaconId, fix)
             _status.update { it.copy(queued = app.db.outboxCount()) }
             trigger.trySend(Unit)
@@ -309,14 +341,107 @@ class ShareService : Service() {
 
     /** Команда "точку сейчас": одна точка с высокой точностью вне очереди политики. */
     private fun locateNow() {
-        synchronized(this) { policy.forceNext() }
         _status.update { it.copy(lastCommandAt = System.currentTimeMillis()) }
+        burst(BURST_TIMEOUT_MS, force = true)
+    }
+
+    /**
+     * Короткий запрос с высокой точностью. С force первая точка уходит без проверок,
+     * без него решает политика: так проверяется, не начал ли телефон двигаться.
+     * Запрос заканчивается на первой отправленной точке (onLocation) или по концу
+     * окна. Окно держится под wake lock: без него задержка на спящем процессоре
+     * растягивается, и GPS остаётся включённым дольше окна.
+     */
+    private fun burst(windowMs: Long, force: Boolean) {
+        if (force) synchronized(this) { policy.forceNext() }
+        burstLock.acquire(windowMs + 5_000)
         spec.value = BURST
         burstJob?.cancel()
         burstJob = scope.launch {
-            delay(BURST_TIMEOUT_MS)
-            spec.value = policy.request()
+            try {
+                delay(windowMs)
+                spec.value = policy.request()
+                updateMotionTrigger()
+            } finally {
+                if (burstLock.isHeld) burstLock.release()
+            }
         }
+    }
+
+    /**
+     * Проверка по будильнику. Контрольная точка на стоянке уходит из onLocation, но
+     * только если источник вообще присылает точки: без сетевой геолокации экономный
+     * запрос обслуживает GPS, а в помещении он может молчать часами. Будильник
+     * срабатывает и в Doze и, если давно ничего не уходило, включает короткий
+     * точный запрос. Здесь же проверяется конец трансляции: задержка в корутине на
+     * спящем процессоре не идёт.
+     */
+    private suspend fun heartbeat() {
+        val rec = app.shareStore.load() ?: return
+        if (runJob?.isActive != true) {
+            // Процесс перезапущен будильником, а служба ещё не продолжила трансляцию.
+            resume()
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (now >= rec.expiresAt) {
+            end(sendStop = true)
+            return
+        }
+        scheduleHeartbeat()
+        // Отсчёт от постановки точки в очередь, а не от удачной отправки: без сети
+        // точки копятся с правильным временем, и лишний GPS им не нужен. Запас на
+        // окно запроса нужен, иначе будильник, пришедший чуть раньше пяти минут от
+        // прошлой контрольной точки, пропустил бы её и интервал вырос бы до десяти.
+        if (now - lastQueuedAt >= HEARTBEAT_MS - HEARTBEAT_BURST_MS && burstJob?.isActive != true) {
+            Log.i(TAG, "давно не было точки, короткий точный запрос")
+            burst(HEARTBEAT_BURST_MS, force = true)
+        }
+    }
+
+    private val motionListener = object : TriggerEventListener() {
+        override fun onTrigger(event: TriggerEvent?) {
+            motionArmed = false
+            if (runJob?.isActive != true || policy.mode != Mode.STATIONARY) return
+            Log.i(TAG, "датчик значительного движения, проверка точным запросом")
+            burst(MOTION_PROBE_MS, force = false)
+        }
+    }
+
+    /**
+     * Датчик значительного движения взводится только на стоянке. Он срабатывает один
+     * раз, после срабатывания его взводит снова конец проверочного запроса или
+     * следующий переход в стоянку. Если датчика нет, начало движения заметит
+     * контрольная точка по будильнику, то есть с задержкой до 5 минут.
+     */
+    @Synchronized
+    private fun updateMotionTrigger() {
+        val sensor = motionSensor ?: return
+        val sm = getSystemService(SensorManager::class.java)
+        val want = runJob?.isActive == true && policy.mode == Mode.STATIONARY
+        if (want && !motionArmed) {
+            motionArmed = sm.requestTriggerSensor(motionListener, sensor)
+        } else if (!want && motionArmed) {
+            sm.cancelTriggerSensor(motionListener, sensor)
+            motionArmed = false
+        }
+    }
+
+    private fun heartbeatIntent(): PendingIntent = PendingIntent.getForegroundService(
+        this,
+        2,
+        Intent(this, ShareService::class.java).setAction(ACTION_HEARTBEAT),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
+    private fun scheduleHeartbeat() {
+        // Неточный будильник: точное время здесь не нужно, а точные требуют
+        // отдельного разрешения начиная с Android 12.
+        getSystemService(AlarmManager::class.java).setAndAllowWhileIdle(
+            AlarmManager.ELAPSED_REALTIME_WAKEUP,
+            SystemClock.elapsedRealtime() + HEARTBEAT_MS,
+            heartbeatIntent(),
+        )
     }
 
     // MatrixSession подписан только на комнату собеседников, поэтому комната
@@ -329,7 +454,24 @@ class ShareService : Service() {
             if (System.currentTimeMillis() - e.serverTs > COMMAND_MAX_AGE_MS) return@collect
             val cmd = Beacon.parseCommand(e.contentJson) ?: return@collect
             Log.i(TAG, "команда ${cmd.action} от $peer")
-            if (cmd.action == Beacon.CMD_LOCATE_NOW) locateNow()
+            when (cmd.action) {
+                Beacon.CMD_LOCATE_NOW -> locateNow()
+                Beacon.CMD_SEND_TRACK -> scope.launch { resendTrack(cmd.since ?: 0) }
+            }
+        }
+    }
+
+    private suspend fun resendTrack(since: Long) {
+        val rec = app.shareStore.load() ?: return
+        val fixes = app.db.sentSince(rec.beaconId, since, RESEND_MAX_POINTS)
+        if (fixes.isEmpty()) return
+        try {
+            app.matrix.sendTrack(rec.roomId, rec.beaconId, fixes)
+            Log.i(TAG, "повторено точек: ${fixes.size}")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "трек не повторён", e)
         }
     }
 
@@ -365,6 +507,7 @@ class ShareService : Service() {
                 val ids = group.map { it.id }
                 try {
                     app.matrix.sendFixes(first.roomId, first.beaconId, group.map { it.fix })
+                    app.db.recordSent(first.beaconId, group.map { it.fix })
                     app.db.removeFromOutbox(ids)
                     _status.update {
                         it.copy(
@@ -440,6 +583,7 @@ class ShareService : Service() {
         private const val ACTION_START = "org.matrixgeo.share.START"
         private const val ACTION_STOP = "org.matrixgeo.share.STOP"
         private const val ACTION_RESUME = "org.matrixgeo.share.RESUME"
+        private const val ACTION_HEARTBEAT = "org.matrixgeo.share.HEARTBEAT"
         private const val EXTRA_DURATION = "duration"
         private const val EXTRA_STRATEGY = "strategy"
         private const val SYNC_HOLDER = "share"
@@ -450,6 +594,12 @@ class ShareService : Service() {
         private const val SOURCE_RETRY_MS = 30_000L
         private const val FIRST_FIX_TIMEOUT_MS = 120_000L
         private const val BURST_TIMEOUT_MS = 60_000L
+        private const val HEARTBEAT_MS = 5 * 60_000L
+        private const val HEARTBEAT_BURST_MS = 30_000L
+        private const val MOTION_PROBE_MS = 60_000L
+
+        // Десять пачек трека: больше за один запрос не повторяется.
+        private const val RESEND_MAX_POINTS = 3_000
         private const val FINAL_FLUSH_MS = 15_000L
         private const val WAKELOCK_MS = 60_000L
         private const val COMMAND_MAX_AGE_MS = 5 * 60_000L

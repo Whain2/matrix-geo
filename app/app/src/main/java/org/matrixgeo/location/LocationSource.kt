@@ -45,7 +45,11 @@ class MicrogLocationSource(private val context: Context, private val target: Str
     @SuppressLint("MissingPermission")
     override fun updates(spec: LocationRequestSpec): Flow<Location> = callbackFlow {
         val client = LocationServices.getFusedLocationProviderClient(context)
-        val priority = if (spec.highAccuracy) Priority.PRIORITY_HIGH_ACCURACY else Priority.PRIORITY_BALANCED_POWER_ACCURACY
+        val priority = when {
+            spec.passive -> Priority.PRIORITY_PASSIVE
+            spec.highAccuracy -> Priority.PRIORITY_HIGH_ACCURACY
+            else -> Priority.PRIORITY_BALANCED_POWER_ACCURACY
+        }
         val request = LocationRequest.Builder(priority, spec.intervalMs)
             .setMinUpdateIntervalMillis(spec.minIntervalMs)
             .build()
@@ -102,12 +106,15 @@ class PlatformLocationSource(private val context: Context) : LocationSource {
 
     @SuppressLint("MissingPermission")
     override fun updates(spec: LocationRequestSpec): Flow<Location> = callbackFlow {
-        val provider = provider(spec.highAccuracy)
-            ?: throw IllegalStateException("на телефоне выключена геолокация")
-        val quality = if (spec.highAccuracy) {
-            LocationRequestCompat.QUALITY_HIGH_ACCURACY
+        val provider = if (spec.passive) {
+            LocationManager.PASSIVE_PROVIDER
         } else {
-            LocationRequestCompat.QUALITY_BALANCED_POWER_ACCURACY
+            provider(spec.highAccuracy) ?: throw IllegalStateException("на телефоне выключена геолокация")
+        }
+        val quality = when {
+            spec.passive -> LocationRequestCompat.QUALITY_LOW_POWER
+            spec.highAccuracy -> LocationRequestCompat.QUALITY_HIGH_ACCURACY
+            else -> LocationRequestCompat.QUALITY_BALANCED_POWER_ACCURACY
         }
         val request = LocationRequestCompat.Builder(spec.intervalMs)
             .setQuality(quality)

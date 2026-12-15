@@ -8,6 +8,9 @@ import android.content.Intent
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.matrixgeo.Fmt
@@ -17,6 +20,7 @@ import org.matrixgeo.data.TrackPoint
 import org.matrixgeo.matrix.Beacon
 import org.matrixgeo.matrix.Fix
 import org.matrixgeo.matrix.GeoUri
+import org.matrixgeo.matrix.Role
 import org.matrixgeo.matrix.RoomEvent
 import org.matrixgeo.ui.MainActivity
 
@@ -25,14 +29,35 @@ import org.matrixgeo.ui.MainActivity
  * разовые m.location. Работает в процессе независимо от экрана, поэтому точки,
  * пришедшие по push, пока приложение закрыто, тоже попадают в историю. Когда экран
  * не на виду, последняя точка и начало и конец трансляции показываются уведомлением.
+ *
+ * Synapse без фильтра отдаёт в синхронизации не больше 10 последних событий
+ * комнаты, а matrix-rust-sdk не даёт ни задать фильтр, ни дочитать пропуск для
+ * своих типов событий. Поэтому после обрыва связи наблюдатель сверяет id событий из
+ * push с тем, что пришло синхронизацией, и недостающее просит у отправителя
+ * командой send_track: тот повторяет трек одной пачкой.
  */
 class ObserverController(private val app: GeoApp) {
     private val prefs = app.getSharedPreferences("observer", Context.MODE_PRIVATE)
+
+    private val gapLock = Any()
+    private val seen = object : LinkedHashMap<String, Unit>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Unit>?) = size > SEEN_MAX
+    }
+
+    // id события из push -> (время самой новой точки до него, время push).
+    private val expected = HashMap<String, Pair<Long, Long>>()
+    private var pendingSince: Long? = null
+    private var pendingCount = 0
+    private var catchUpJob: Job? = null
+
+    @Volatile
+    private var lastCatchUpAt = 0L
 
     fun start() {
         createChannel()
         app.scope.launch {
             app.matrix.events.collect { e ->
+                synchronized(gapLock) { seen[e.eventId] = Unit }
                 try {
                     handle(e)
                 } catch (ex: Exception) {
@@ -72,6 +97,61 @@ class ObserverController(private val app: GeoApp) {
         val added = app.db.addTrack(points)
         if (added > 0 && !app.foreground.value) {
             notifyPoint(points.maxBy { it.fix.ts }, added)
+        }
+    }
+
+    /** Вызывается на каждый push: событие должно прийти синхронизацией. */
+    fun onPushed(eventId: String) {
+        val p = app.matrix.profile ?: return
+        if (p.role != Role.OBSERVER) return
+        val now = System.currentTimeMillis()
+        synchronized(gapLock) {
+            if (seen.containsKey(eventId)) return
+            expected[eventId] = (app.db.latestTrackTs(p.peerUserId) ?: 0L) to now
+        }
+        app.scope.launch {
+            delay(GAP_CHECK_DELAY_MS)
+            checkGaps()
+        }
+    }
+
+    private fun checkGaps() {
+        // Запас нужен для пачки push после восстановления связи: они приходят за
+        // доли секунды, и первая проверка должна забрать их все.
+        val dueBefore = System.currentTimeMillis() - GAP_CHECK_DELAY_MS + GAP_SLACK_MS
+        synchronized(gapLock) {
+            val due = expected.filterValues { it.second <= dueBefore }
+            due.keys.forEach { expected.remove(it) }
+            val missing = due.filterKeys { !seen.containsKey(it) }
+            if (missing.isEmpty()) return
+            val since = missing.values.minOf { it.first }
+            pendingSince = pendingSince?.let { minOf(it, since) } ?: since
+            pendingCount += missing.size
+            if (catchUpJob?.isActive == true) return
+            catchUpJob = app.scope.launch { requestTrack() }
+        }
+    }
+
+    private suspend fun requestTrack() {
+        val wait = lastCatchUpAt + CATCH_UP_INTERVAL_MS - System.currentTimeMillis()
+        if (wait > 0) delay(wait)
+        val (since, count) = synchronized(gapLock) {
+            (pendingSince to pendingCount).also {
+                pendingSince = null
+                pendingCount = 0
+            }
+        }
+        if (since == null) return
+        // Трек повторяет служба трансляции, после её конца отвечать некому.
+        if (app.matrix.peerBeacon.value?.isLiveAt(System.currentTimeMillis()) != true) return
+        lastCatchUpAt = System.currentTimeMillis()
+        Log.i(TAG, "не пришло событий: $count, запрос трека новее ${Fmt.time(since)}")
+        try {
+            app.matrix.sendCommand(Beacon.CMD_SEND_TRACK, since)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "запрос трека не отправлен", e)
         }
     }
 
@@ -155,5 +235,9 @@ class ObserverController(private val app: GeoApp) {
         const val CHANNEL_INFO = "observer_info"
         const val POINT_ID = 10
         const val INFO_ID = 11
+        const val SEEN_MAX = 2_000
+        const val GAP_CHECK_DELAY_MS = 20_000L
+        const val GAP_SLACK_MS = 5_000L
+        const val CATCH_UP_INTERVAL_MS = 30_000L
     }
 }

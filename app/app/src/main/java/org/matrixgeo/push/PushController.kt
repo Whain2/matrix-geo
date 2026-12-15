@@ -116,8 +116,14 @@ class PushController(private val app: GeoApp) {
         }
     }
 
+    /**
+     * Библиотека UnifiedPush вызывает это после каждой регистрации, то есть при
+     * каждом запуске процесса, даже если адрес прежний. Pusher всё равно
+     * перерегистрируется: Synapse молча удаляет pusher, когда шлюз отвечает отказом,
+     * и повтор при запуске возвращает доставку без участия пользователя.
+     */
     fun onNewEndpoint(url: String) {
-        Log.i(TAG, "новый адрес UnifiedPush")
+        Log.i(TAG, if (url == _state.value.endpoint) "адрес UnifiedPush прежний" else "новый адрес UnifiedPush")
         prefs.edit().putString("endpoint", url).apply()
         _state.update { it.copy(endpoint = url, error = null) }
         app.scope.launch { registerPusher(url) }
@@ -147,6 +153,7 @@ class PushController(private val app: GeoApp) {
             JSONObject(String(content)).optJSONObject("notification")?.optString("event_id")
         }.getOrNull()
         Log.i(TAG, "push о событии $eventId")
+        if (!eventId.isNullOrEmpty()) app.observer.onPushed(eventId)
         _state.update { it.copy(lastPushAt = System.currentTimeMillis(), pushes = it.pushes + 1) }
         wakeLock.acquire(PUSH_WAKELOCK_MS)
         app.scope.launch {

@@ -23,10 +23,13 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import org.matrix.rustcomponents.sdk.AuthData
+import org.matrix.rustcomponents.sdk.AuthDataPasswordDetails
 import org.matrix.rustcomponents.sdk.Client
 import org.matrix.rustcomponents.sdk.ClientBuilder
 import org.matrix.rustcomponents.sdk.ClientException
 import org.matrix.rustcomponents.sdk.CreateRoomParameters
+import org.matrix.rustcomponents.sdk.CrossSigningResetAuthType
 import org.matrix.rustcomponents.sdk.HttpPusherData
 import org.matrix.rustcomponents.sdk.Membership
 import org.matrix.rustcomponents.sdk.MembershipState
@@ -46,6 +49,7 @@ import org.matrix.rustcomponents.sdk.SlidingSyncVersionBuilder
 import org.matrix.rustcomponents.sdk.SqliteStoreBuilder
 import org.matrix.rustcomponents.sdk.SyncSettingsV2
 import org.matrix.rustcomponents.sdk.TaskHandle
+import org.matrix.rustcomponents.sdk.VerificationState
 import uniffi.matrix_sdk_base.EncryptionState
 import uniffi.ruma_events.MessageLikeEventType
 import uniffi.ruma_events.StateEventType
@@ -204,6 +208,7 @@ class MatrixSession(
             c = buildClient(homeserverUrl, dirName, key)
             c.login(username, password, "matrix_geo ${Build.MODEL}", null)
             val s = c.session()
+            ensureOwnIdentity(c, s.userId, password)
             val p = Profile(
                 homeserverUrl = s.homeserverUrl,
                 userId = s.userId,
@@ -224,6 +229,36 @@ class MatrixSession(
             c?.close()
             File(sessionsDir, dirName).deleteRecursively()
             _state.value = State.Failed("Вход не удался: ${e.message}")
+        }
+    }
+
+    /**
+     * Делает новое устройство пригодным для сверки собеседника. При первом входе SDK
+     * создаёт ключи перекрёстной подписи сам (autoEnableCrossSigning). При повторном
+     * входе ключи на сервере уже есть, а их закрытых частей у нового устройства нет:
+     * оно остаётся неподписанным, и SDK отказывается сверять других пользователей.
+     * Восстановления ключей из резервной копии в прототипе нет, поэтому ключи
+     * пересоздаются паролем, который у приложения есть только в момент входа.
+     * Собеседнику после этого нужно сверить учётную запись заново.
+     */
+    private suspend fun ensureOwnIdentity(c: Client, userId: String, password: String) {
+        val enc = c.encryption()
+        try {
+            enc.waitForE2eeInitializationTasks()
+            if (enc.verificationState() == VerificationState.VERIFIED) return
+            val handle = enc.resetIdentity() ?: return
+            when (val auth = handle.authType()) {
+                is CrossSigningResetAuthType.Uiaa -> handle.reset(
+                    AuthData.Password(AuthDataPasswordDetails(userId, password, auth.info.session)),
+                )
+                else -> {
+                    Log.w(TAG, "сброс ключей подписи требует входа через браузер, пропущен")
+                    handle.cancel()
+                }
+            }
+            Log.i(TAG, "ключи перекрёстной подписи пересозданы")
+        } catch (e: Exception) {
+            Log.w(TAG, "ключи перекрёстной подписи не пересозданы, сверка собеседника будет недоступна", e)
         }
     }
 
@@ -354,11 +389,25 @@ class MatrixSession(
         }
     }
 
+    /**
+     * Повтор уже отправленных точек одними пачками трека, без m.beacon: m.beacon
+     * означает текущее положение, а здесь точки старые.
+     */
+    suspend fun sendTrack(roomId: String, beaconId: String, fixes: List<Fix>) {
+        if (fixes.isEmpty()) return
+        val c = client ?: error("нет сессии")
+        withEncryptedRoom(c, roomId) { r ->
+            fixes.chunked(Beacon.TRACK_MAX_POINTS).forEach { chunk ->
+                r.sendRaw(Beacon.TRACK_TYPE, Beacon.trackContent(beaconId, chunk).toString(), REQUEST)
+            }
+        }
+    }
+
     /** Команда собеседнику, шифруется как любое событие комнаты. */
-    suspend fun sendCommand(action: String): String {
+    suspend fun sendCommand(action: String, since: Long? = null): String {
         val c = client ?: error("нет сессии")
         val roomId = profile?.roomId ?: error("комната с собеседником ещё не создана")
-        val content = Beacon.commandContent(action, UUID.randomUUID().toString())
+        val content = Beacon.commandContent(action, UUID.randomUUID().toString(), since)
         return withEncryptedRoom(c, roomId) { r ->
             r.sendRaw(Beacon.COMMAND_TYPE, content.toString(), REQUEST)
         }

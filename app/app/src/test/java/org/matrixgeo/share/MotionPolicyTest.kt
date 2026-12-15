@@ -32,6 +32,14 @@ class MotionPolicyTest {
     }
 
     @Test
+    fun movingIgnoresShiftSmallerThanAccuracy() {
+        val p = MotionPolicy()
+        p.onFix(fix(0.0, 0, acc = 60.0))
+        assertFalse(p.onFix(fix(40.0, 10_000, acc = 60.0)).send)
+        assertTrue(p.onFix(fix(70.0, 20_000, acc = 60.0)).send)
+    }
+
+    @Test
     fun switchesToStationaryAfterTwoMinutesInPlace() {
         val p = MotionPolicy()
         var ts = 0L
@@ -43,8 +51,8 @@ class MotionPolicyTest {
         assertTrue(d.modeChanged)
         assertTrue(d.send)
         assertEquals(Mode.STATIONARY, p.mode)
+        assertTrue(p.request().passive)
         assertFalse(p.request().highAccuracy)
-        assertEquals(120_000, p.request().intervalMs)
     }
 
     @Test

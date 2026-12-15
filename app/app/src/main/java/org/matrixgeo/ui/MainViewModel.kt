@@ -8,10 +8,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.matrixgeo.GeoApp
 import org.matrixgeo.data.TrackPoint
 import org.matrixgeo.matrix.Beacon
@@ -41,7 +43,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun logout() {
         viewModelScope.launch {
-            if (ShareService.status.value.active) ShareService.stop(getApplication())
+            if (ShareService.status.value.active) {
+                ShareService.stop(getApplication())
+                // Конец трансляции (beacon_info с live=false) уходит от имени этого
+                // устройства: выход раньше времени оставил бы у наблюдателя
+                // трансляцию, которая идёт до истечения срока.
+                withTimeoutOrNull(STOP_WAIT_MS) { ShareService.status.first { !it.active && !it.starting } }
+            }
             push.unregisterForLogout()
             session.logout()
             withContext(Dispatchers.IO) { geo.db.clearAll() }
@@ -83,5 +91,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private companion object {
         const val TRACK_LIMIT = 500
+
+        // Служба ждёт отправки последних точек до 15 с, плюс beacon_info.
+        const val STOP_WAIT_MS = 25_000L
     }
 }

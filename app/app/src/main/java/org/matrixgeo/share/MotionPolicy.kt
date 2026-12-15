@@ -10,11 +10,15 @@ import kotlin.math.sqrt
 
 enum class Mode { MOVING, STATIONARY }
 
-/** Что просить у источника геолокации в текущем режиме. */
+/**
+ * Что просить у источника геолокации в текущем режиме. Пассивный запрос сам ничего
+ * не включает: приходят только точки, которые запросили другие приложения.
+ */
 data class LocationRequestSpec(
     val intervalMs: Long,
     val minIntervalMs: Long,
     val highAccuracy: Boolean,
+    val passive: Boolean = false,
 )
 
 enum class Strategy {
@@ -31,7 +35,12 @@ enum class Strategy {
  * юнит-тестами.
  *
  * Стоянка определяется по смещению: если за stillAfterMs телефон не ушёл дальше
- * stillRadiusM от точки, где началось окно, опрос переходит в редкий и экономный.
+ * stillRadiusM от точки, где началось окно, активный запрос снимается и остаётся
+ * пассивный. Даже редкий экономный запрос на телефоне без сетевой геолокации держит
+ * GPS включённым почти всё время. Контрольную точку раз в
+ * stationaryHeartbeatMs и проверку начала движения делает служба короткими точными
+ * запросами (будильник, датчик значительного движения), а политика решает по
+ * точкам, которые они дают.
  * Порог смещения увеличивается на погрешность точки: на стоянке источник выдаёт
  * точки по сети с погрешностью 30-100 м, и без этой поправки разброс таких точек
  * выглядел бы как движение.
@@ -43,8 +52,7 @@ class MotionPolicy(
     data class Config(
         val movingIntervalMs: Long = 10_000,
         val movingMinIntervalMs: Long = 5_000,
-        val stationaryIntervalMs: Long = 120_000,
-        val stationaryMinIntervalMs: Long = 60_000,
+        val passiveIntervalMs: Long = 60_000,
         val continuousIntervalMs: Long = 5_000,
         val stillRadiusM: Double = 30.0,
         val stillAfterMs: Long = 120_000,
@@ -71,7 +79,7 @@ class MotionPolicy(
         mode == Mode.MOVING ->
             LocationRequestSpec(cfg.movingIntervalMs, cfg.movingMinIntervalMs, highAccuracy = true)
         else ->
-            LocationRequestSpec(cfg.stationaryIntervalMs, cfg.stationaryMinIntervalMs, highAccuracy = false)
+            LocationRequestSpec(cfg.passiveIntervalMs, cfg.passiveIntervalMs, highAccuracy = false, passive = true)
     }
 
     /** Следующая точка уйдёт без проверок: так отвечает команда "точку сейчас". */
@@ -141,7 +149,10 @@ class MotionPolicy(
                 if (acc > cfg.maxAccuracyM && lastAcc <= acc && silence < cfg.moveMaxSilenceMs) {
                     false
                 } else {
-                    silence >= cfg.moveMaxSilenceMs || distanceM(last.point, fix.point) >= cfg.moveSendDistanceM
+                    // Сдвиг меньше погрешности точки от шума не отличить: в помещении
+                    // GPS с погрешностью 60 м иначе отправлял бы каждую точку.
+                    silence >= cfg.moveMaxSilenceMs ||
+                        distanceM(last.point, fix.point) >= max(cfg.moveSendDistanceM, acc)
                 }
             }
             Mode.STATIONARY -> silence >= cfg.stationaryHeartbeatMs

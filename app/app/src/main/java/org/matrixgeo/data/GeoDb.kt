@@ -36,9 +36,11 @@ data class TrackPoint(
  * приложения.
  *
  * Очередь пишется до попытки отправки: точка, снятая без сети или перед убийством
- * процесса, уходит позже со своим временем снятия.
+ * процесса, уходит позже со своим временем снятия. Отправленные точки отправитель
+ * хранит сутки в sent: по ним он повторяет трек наблюдателю, который пропустил
+ * события, пока был без сети.
  */
-class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 1) {
+class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 2) {
     private val _changes = MutableStateFlow(0L)
 
     /** Счётчик изменений: экраны перечитывают данные, когда он растёт. */
@@ -68,9 +70,29 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 1) {
                 received_at INTEGER NOT NULL)""",
         )
         db.execSQL("CREATE INDEX track_ts ON track(ts)")
+        createV2(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            db.execSQL("DELETE FROM track WHERE rowid NOT IN (SELECT min(rowid) FROM track GROUP BY sender, ts)")
+            createV2(db)
+        }
+    }
+
+    private fun createV2(db: SQLiteDatabase) {
+        db.execSQL(
+            """CREATE TABLE sent(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                beacon_id TEXT NOT NULL,
+                lat REAL NOT NULL, lon REAL NOT NULL, acc REAL,
+                ts INTEGER NOT NULL)""",
+        )
+        db.execSQL("CREATE INDEX sent_beacon_ts ON sent(beacon_id, ts)")
+        // Повтор трека по запросу приходит новым событием с новыми ключами точек:
+        // уже принятые точки отсекаются по отправителю и времени снятия.
+        db.execSQL("CREATE UNIQUE INDEX track_sender_ts ON track(sender, ts)")
+    }
 
     private fun bump() = _changes.update { it + 1 }
 
@@ -145,6 +167,50 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 1) {
         bump()
     }
 
+    fun recordSent(beaconId: String, fixes: List<Fix>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (f in fixes) {
+                db.insert(
+                    "sent",
+                    null,
+                    ContentValues().apply {
+                        put("beacon_id", beaconId)
+                        put("lat", f.point.lat)
+                        put("lon", f.point.lon)
+                        put("acc", f.point.accuracyM)
+                        put("ts", f.ts)
+                    },
+                )
+            }
+            db.delete("sent", "ts < ?", arrayOf((System.currentTimeMillis() - SENT_KEEP_MS).toString()))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** Отправленные точки трансляции новее since, старые первыми, не больше limit самых новых. */
+    fun sentSince(beaconId: String, since: Long, limit: Int): List<Fix> =
+        readableDatabase.rawQuery(
+            "SELECT lat, lon, acc, ts FROM (SELECT lat, lon, acc, ts FROM sent " +
+                "WHERE beacon_id = ? AND ts > ? ORDER BY ts DESC LIMIT ?) ORDER BY ts",
+            arrayOf(beaconId, since.toString(), limit.toString()),
+        ).use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    add(Fix(GeoPoint(c.getDouble(0), c.getDouble(1), if (c.isNull(2)) null else c.getDouble(2)), c.getLong(3)))
+                }
+            }
+        }
+
+    /** Время снятия самой новой принятой точки собеседника, null если точек нет. */
+    fun latestTrackTs(sender: String): Long? =
+        readableDatabase.rawQuery("SELECT max(ts) FROM track WHERE sender = ?", arrayOf(sender)).use { c ->
+            if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else null
+        }
+
     /** Возвращает число новых точек: повторная доставка того же события ничего не добавляет. */
     fun addTrack(points: List<TrackPoint>): Int {
         var added = 0
@@ -218,10 +284,12 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 1) {
     fun clearAll() {
         writableDatabase.delete("outbox", null, null)
         writableDatabase.delete("track", null, null)
+        writableDatabase.delete("sent", null, null)
         bump()
     }
 
     private companion object {
         const val OUTBOX_LIMIT = 20_000
+        const val SENT_KEEP_MS = 24 * 3600_000L
     }
 }
