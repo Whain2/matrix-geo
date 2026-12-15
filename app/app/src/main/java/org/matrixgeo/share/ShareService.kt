@@ -24,6 +24,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -243,12 +244,29 @@ class ShareService : Service() {
         var source: LocationSource = MicrogLocationSource.findTarget(this)
             ?.let { MicrogLocationSource(this, it) }
             ?: platform
+        // Библиотека microG при сбое подключения к сервису может не сообщить об
+        // ошибке и просто молчать, поэтому до первой точки работает сторож.
+        var sourceAnswered = false
         spec.filterNotNull().collectLatest { s ->
             while (true) {
                 val src = source
                 _status.update { it.copy(source = src.name) }
                 try {
-                    src.updates(s).collect { onLocation(rec, it) }
+                    coroutineScope {
+                        val watchdog = if (src !== platform && !sourceAnswered) {
+                            launch {
+                                delay(FIRST_FIX_TIMEOUT_MS)
+                                throw IllegalStateException("нет ни одной точки за ${FIRST_FIX_TIMEOUT_MS / 1000} с")
+                            }
+                        } else {
+                            null
+                        }
+                        src.updates(s).collect {
+                            sourceAnswered = true
+                            watchdog?.cancel()
+                            onLocation(rec, it)
+                        }
+                    }
                     return@collectLatest
                 } catch (e: CancellationException) {
                     throw e
@@ -257,6 +275,7 @@ class ShareService : Service() {
                     _status.update { it.copy(lastError = "${src.name}: ${e.message}") }
                     if (src !== platform) {
                         source = platform
+                        sourceAnswered = false
                     } else {
                         delay(SOURCE_RETRY_MS)
                     }
@@ -429,6 +448,7 @@ class ShareService : Service() {
         private const val MIN_BACKOFF_MS = 2_000L
         private const val MAX_BACKOFF_MS = 5 * 60_000L
         private const val SOURCE_RETRY_MS = 30_000L
+        private const val FIRST_FIX_TIMEOUT_MS = 120_000L
         private const val BURST_TIMEOUT_MS = 60_000L
         private const val FINAL_FLUSH_MS = 15_000L
         private const val WAKELOCK_MS = 60_000L

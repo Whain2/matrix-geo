@@ -29,6 +29,7 @@ import org.matrix.rustcomponents.sdk.ClientException
 import org.matrix.rustcomponents.sdk.CreateRoomParameters
 import org.matrix.rustcomponents.sdk.HttpPusherData
 import org.matrix.rustcomponents.sdk.Membership
+import org.matrix.rustcomponents.sdk.MembershipState
 import org.matrix.rustcomponents.sdk.PushFormat
 import org.matrix.rustcomponents.sdk.PusherIdentifiers
 import org.matrix.rustcomponents.sdk.PusherKind
@@ -144,6 +145,8 @@ class MatrixSession(
     private var subscribedRoom: String? = null
 
     val profile: Profile? get() = (_state.value as? State.Ready)?.profile
+
+    val verification = PeerVerification(scope)
 
     init {
         scope.launch {
@@ -287,14 +290,10 @@ class MatrixSession(
                 }
             }
         }
-        c.getDmRoom(p.peerUserId)?.use { r ->
-            if (r.membership() == Membership.JOINED &&
-                r.latestEncryptionState() == EncryptionState.ENCRYPTED
-            ) {
-                rememberRoom(r.id())
-                refreshRoom(c)
-                return r.id()
-            }
+        findJoinedRoom(c)?.let { id ->
+            rememberRoom(id)
+            refreshRoom(c)
+            return id
         }
         val id = c.createRoom(
             CreateRoomParameters(
@@ -418,6 +417,7 @@ class MatrixSession(
         _sync.value = SyncStatus()
         ensureSubscriptions(c)
         scope.launch {
+            verification.attach(c, p.peerUserId)
             refreshRoom(c)
             refreshBeacons(c)
         }
@@ -470,8 +470,10 @@ class MatrixSession(
             it.copy(lastOkAt = System.currentTimeMillis(), lastError = null, failuresInRow = 0, nextRetryAt = null)
         }
         acceptPeerInvites(c, r.rooms.invited)
+        if (profile?.roomId == null) findJoinedRoom(c)?.let { rememberRoom(it) }
         refreshRoom(c)
         refreshBeacons(c)
+        verification.refresh()
     }
 
     /** true, если сессия отозвана и клиент закрыт: повторять бессмысленно, нужен новый вход. */
@@ -488,6 +490,30 @@ class MatrixSession(
             }
         }
         return true
+    }
+
+    /**
+     * Уже существующая комната с собеседником с включённым шифрованием. Нужна при
+     * повторном входе: приглашения больше не будет, а комната в профиле нового
+     * устройства пуста. Сначала комната из m.direct, затем любая, где собеседник
+     * состоит или приглашён (m.direct у приглашённой стороны SDK заполняет не всегда).
+     */
+    private suspend fun findJoinedRoom(c: Client): String? {
+        val peer = profile?.peerUserId ?: return null
+        suspend fun fits(r: Room): Boolean =
+            r.membership() == Membership.JOINED &&
+                r.latestEncryptionState() == EncryptionState.ENCRYPTED &&
+                try {
+                    val m = r.member(peer).membership
+                    m is MembershipState.Join || m is MembershipState.Invite
+                } catch (e: Exception) {
+                    false
+                }
+        c.getDmRoom(peer)?.use { r -> if (fits(r)) return r.id() }
+        for (room in c.rooms()) {
+            room.use { r -> if (fits(r)) return r.id() }
+        }
+        return null
     }
 
     /**
@@ -633,6 +659,7 @@ class MatrixSession(
     }
 
     private fun forgetLocalSession() {
+        verification.detach()
         store.load()?.let { File(sessionsDir, it.storeDir).deleteRecursively() }
         store.clear()
         _room.value = null

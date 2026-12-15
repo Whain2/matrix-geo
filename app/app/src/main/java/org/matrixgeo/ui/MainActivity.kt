@@ -141,6 +141,8 @@ private fun Home(vm: MainViewModel, profile: Profile) {
     status?.let { Text(it) }
 
     HorizontalDivider()
+    VerificationPanel(vm)
+    HorizontalDivider()
     SetupPanel(vm, profile.role)
     HorizontalDivider()
     OutlinedButton(onClick = vm::logout) { Text("Выйти") }

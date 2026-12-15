@@ -133,7 +133,7 @@ class PushController(private val app: GeoApp) {
         prefs.edit().remove("endpoint").remove("pusher_for").apply()
         _state.update { it.copy(endpoint = null, pusherFor = null) }
         if (endpoint != null) {
-            app.scope.launch { runCatching { app.matrix.deletePusher(endpoint) } }
+            app.scope.launch { deletePusherQuietly(endpoint) }
         }
     }
 
@@ -161,10 +161,19 @@ class PushController(private val app: GeoApp) {
     /** Снимает pusher перед выходом: после выхода устройство на сервере удаляется вместе с ним. */
     suspend fun unregisterForLogout() {
         val endpoint = _state.value.endpoint ?: return
-        runCatching { app.matrix.deletePusher(endpoint) }
+        deletePusherQuietly(endpoint)
         UnifiedPush.unregister(app)
         prefs.edit().clear().apply()
         _state.update { PushState(distributors = it.distributors) }
+    }
+
+    // Ошибка снятия pusher не должна мешать выходу и смене адреса UnifiedPush.
+    private suspend fun deletePusherQuietly(endpoint: String) {
+        try {
+            app.matrix.deletePusher(endpoint)
+        } catch (e: Exception) {
+            Log.w(TAG, "pusher не снят", e)
+        }
     }
 
     private suspend fun registerPusher(endpoint: String) = lock.withLock {
