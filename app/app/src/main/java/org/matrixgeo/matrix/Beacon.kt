@@ -1,0 +1,141 @@
+package org.matrixgeo.matrix
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Форматы событий live location (MSC3488, MSC3489, MSC3672) и собственных событий
+ * приложения. Типы с префиксом org.matrix.msc3672 те же, что шлют Element и ruma:
+ * стабильные m.beacon и m.beacon_info клиенты пока не понимают.
+ *
+ * beacon_info - событие состояния и уходит на сервер открытым: сервер видит, что
+ * трансляция идёт и сколько продлится, но не координаты. Координаты идут только в
+ * m.beacon и в пачках трека, оба шифруются Megolm.
+ */
+object Beacon {
+    const val INFO_TYPE = "org.matrix.msc3672.beacon_info"
+    const val BEACON_TYPE = "org.matrix.msc3672.beacon"
+
+    // Пачка точек, накопленных без сети: одно событие вместо сотен, иначе очередь
+    // упирается в ограничение частоты сообщений Synapse (rc_message).
+    const val TRACK_TYPE = "org.matrixgeo.track"
+    const val COMMAND_TYPE = "org.matrixgeo.command"
+
+    const val CMD_LOCATE_NOW = "locate_now"
+
+    // Предел размера события в Matrix 64 КиБ, точка в пачке занимает около 80 байт.
+    const val TRACK_MAX_POINTS = 300
+
+    fun infoContent(live: Boolean, startTs: Long, timeoutMs: Long, description: String): JSONObject =
+        JSONObject()
+            .put("description", description)
+            .put("live", live)
+            .put("org.matrix.msc3488.ts", startTs)
+            .put("timeout", timeoutMs)
+            .put("org.matrix.msc3488.asset", JSONObject().put("type", "m.self"))
+
+    fun beaconContent(beaconInfoId: String, fix: Fix): JSONObject =
+        JSONObject()
+            .put(
+                "m.relates_to",
+                JSONObject().put("rel_type", "m.reference").put("event_id", beaconInfoId),
+            )
+            .put("org.matrix.msc3488.location", JSONObject().put("uri", GeoUri.format(fix.point)))
+            .put("org.matrix.msc3488.ts", fix.ts)
+
+    fun trackContent(beaconInfoId: String, fixes: List<Fix>): JSONObject {
+        val points = JSONArray()
+        fixes.forEach { f ->
+            points.put(JSONObject().put("uri", GeoUri.format(f.point)).put("ts", f.ts))
+        }
+        return JSONObject()
+            .put(
+                "m.relates_to",
+                JSONObject().put("rel_type", "m.reference").put("event_id", beaconInfoId),
+            )
+            .put("points", points)
+    }
+
+    fun commandContent(action: String, requestId: String): JSONObject =
+        JSONObject().put("action", action).put("request_id", requestId)
+
+    data class Info(
+        val eventId: String?,
+        val sender: String,
+        val live: Boolean,
+        val startTs: Long,
+        val timeoutMs: Long,
+        val description: String?,
+    ) {
+        val expiresAt: Long get() = startTs + timeoutMs
+
+        fun isLiveAt(now: Long): Boolean = live && now < expiresAt
+    }
+
+    fun parseInfo(eventId: String?, sender: String, json: String): Info? {
+        val c = try {
+            JSONObject(json)
+        } catch (e: Exception) {
+            return null
+        }
+        if (!c.has("live")) return null
+        return Info(
+            eventId = eventId,
+            sender = sender,
+            live = c.optBoolean("live"),
+            startTs = c.optLong("org.matrix.msc3488.ts"),
+            timeoutMs = c.optLong("timeout"),
+            description = c.optString("description").takeIf { it.isNotEmpty() },
+        )
+    }
+
+    /** Точки из m.beacon (одна) или из пачки трека (несколько). */
+    data class Parsed(val beaconInfoId: String?, val fixes: List<Fix>)
+
+    fun parseBeacon(json: String): Parsed? {
+        val c = try {
+            JSONObject(json)
+        } catch (e: Exception) {
+            return null
+        }
+        val uri = c.optJSONObject("org.matrix.msc3488.location")?.optString("uri") ?: return null
+        val point = GeoUri.parse(uri) ?: return null
+        val ts = c.optLong("org.matrix.msc3488.ts", 0L).takeIf { it > 0 } ?: return null
+        return Parsed(relatesTo(c), listOf(Fix(point, ts)))
+    }
+
+    fun parseTrack(json: String): Parsed? {
+        val c = try {
+            JSONObject(json)
+        } catch (e: Exception) {
+            return null
+        }
+        val arr = c.optJSONArray("points") ?: return null
+        val fixes = (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val p = GeoUri.parse(o.optString("uri")) ?: return@mapNotNull null
+            val ts = o.optLong("ts", 0L).takeIf { it > 0 } ?: return@mapNotNull null
+            Fix(p, ts)
+        }
+        if (fixes.isEmpty()) return null
+        return Parsed(relatesTo(c), fixes)
+    }
+
+    data class Command(val action: String, val requestId: String)
+
+    fun parseCommand(json: String): Command? {
+        val c = try {
+            JSONObject(json)
+        } catch (e: Exception) {
+            return null
+        }
+        val action = c.optString("action").takeIf { it.isNotEmpty() } ?: return null
+        return Command(action, c.optString("request_id"))
+    }
+
+    private fun relatesTo(c: JSONObject): String? =
+        c.optJSONObject("m.relates_to")?.optString("event_id")?.takeIf { it.isNotEmpty() }
+}
+
+/** Определение местоположения: точка и время снятия по часам телефона. */
+data class Fix(val point: GeoPoint, val ts: Long)

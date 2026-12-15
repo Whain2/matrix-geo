@@ -1,0 +1,58 @@
+package org.matrixgeo.matrix
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class BeaconTest {
+    private val fix = Fix(GeoPoint(55.7558, 37.6173, 12.0), 1_700_000_000_123)
+
+    @Test
+    fun beaconRoundTripKeepsFixTimeAndRelation() {
+        val json = Beacon.beaconContent("\$info", fix).toString()
+        val parsed = Beacon.parseBeacon(json)!!
+        assertEquals("\$info", parsed.beaconInfoId)
+        assertEquals(fix.ts, parsed.fixes.single().ts)
+        assertEquals(55.7558, parsed.fixes.single().point.lat, 1e-6)
+        assertEquals(12.0, parsed.fixes.single().point.accuracyM!!, 0.5)
+    }
+
+    @Test
+    fun beaconHasReferenceRelationAsMsc3672Requires() {
+        val c = Beacon.beaconContent("\$info", fix)
+        assertEquals("m.reference", c.getJSONObject("m.relates_to").getString("rel_type"))
+    }
+
+    @Test
+    fun trackRoundTripKeepsOrder() {
+        val fixes = (0 until 5).map { Fix(GeoPoint(55.0 + it * 0.001, 37.0, 5.0), 1000L + it) }
+        val parsed = Beacon.parseTrack(Beacon.trackContent("\$info", fixes).toString())!!
+        assertEquals(fixes.map { it.ts }, parsed.fixes.map { it.ts })
+    }
+
+    @Test
+    fun infoLivenessDependsOnTimeout() {
+        val info = Beacon.parseInfo("\$e", "@a:b", Beacon.infoContent(true, 1_000, 60_000, "x").toString())!!
+        assertTrue(info.isLiveAt(30_000))
+        assertFalse(info.isLiveAt(61_000))
+        val stopped = Beacon.parseInfo("\$e", "@a:b", Beacon.infoContent(false, 1_000, 60_000, "x").toString())!!
+        assertFalse(stopped.isLiveAt(30_000))
+    }
+
+    @Test
+    fun commandRoundTrip() {
+        val cmd = Beacon.parseCommand(Beacon.commandContent(Beacon.CMD_LOCATE_NOW, "r1").toString())!!
+        assertEquals(Beacon.CMD_LOCATE_NOW, cmd.action)
+        assertEquals("r1", cmd.requestId)
+    }
+
+    @Test
+    fun garbageIsRejected() {
+        assertNull(Beacon.parseBeacon("{}"))
+        assertNull(Beacon.parseBeacon("not json"))
+        assertNull(Beacon.parseTrack("{\"points\":[]}"))
+        assertNull(Beacon.parseInfo(null, "@a:b", "{}"))
+    }
+}

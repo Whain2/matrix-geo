@@ -7,52 +7,63 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.matrix.rustcomponents.sdk.Client
 import org.matrix.rustcomponents.sdk.ClientBuilder
 import org.matrix.rustcomponents.sdk.ClientException
 import org.matrix.rustcomponents.sdk.CreateRoomParameters
+import org.matrix.rustcomponents.sdk.HttpPusherData
 import org.matrix.rustcomponents.sdk.Membership
+import org.matrix.rustcomponents.sdk.PushFormat
+import org.matrix.rustcomponents.sdk.PusherIdentifiers
+import org.matrix.rustcomponents.sdk.PusherKind
+import org.matrix.rustcomponents.sdk.RequestConfigOverride
+import org.matrix.rustcomponents.sdk.Room
 import org.matrix.rustcomponents.sdk.RoomMessageLikeEvent
 import org.matrix.rustcomponents.sdk.RoomMessageLikeEventsListener
 import org.matrix.rustcomponents.sdk.RoomPreset
 import org.matrix.rustcomponents.sdk.RoomVisibility
 import org.matrix.rustcomponents.sdk.Session
+import org.matrix.rustcomponents.sdk.ShieldState
 import org.matrix.rustcomponents.sdk.SlidingSyncVersion
 import org.matrix.rustcomponents.sdk.SlidingSyncVersionBuilder
 import org.matrix.rustcomponents.sdk.SqliteStoreBuilder
 import org.matrix.rustcomponents.sdk.SyncSettingsV2
+import org.matrix.rustcomponents.sdk.TaskHandle
 import uniffi.matrix_sdk_base.EncryptionState
 import uniffi.ruma_events.MessageLikeEventType
+import uniffi.ruma_events.StateEventType
+import uniffi.ruma_events.messageLikeEventTypeFromString
 import java.io.File
 import java.security.SecureRandom
 import java.util.UUID
 import kotlin.random.Random
 
-/** Точка, принятая наблюдателем. */
-data class ReceivedLocation(
+/** Событие из комнаты собеседников, уже расшифрованное SDK. */
+data class RoomEvent(
+    val type: String,
     val eventId: String,
     val sender: String,
     val senderDevice: String?,
-    val point: GeoPoint,
-    // Время снятия точки по часам отправителя, если он его передал.
-    val fixTs: Long?,
     val serverTs: Long,
-    // true, если событие пришло зашифрованным и SDK его расшифровал.
+    val contentJson: String,
     val encrypted: Boolean,
+    val verified: Boolean,
 )
 
 data class SyncStatus(
@@ -60,6 +71,7 @@ data class SyncStatus(
     val lastError: String? = null,
     val failuresInRow: Int = 0,
     val nextRetryAt: Long? = null,
+    val continuous: Boolean = false,
 )
 
 // Счётчиков участников здесь нет: при обычном /sync без ленивой загрузки участников
@@ -74,7 +86,13 @@ data class RoomStatus(
  * Клиент Matrix на matrix-rust-sdk для одной учётной записи и одной комнаты 1:1 с
  * собеседником. Один экземпляр на процесс, создаётся в GeoApp.
  *
- * Синхронизация идёт своим циклом поверх разового syncOnceV2: цикл syncV2 из SDK
+ * Синхронизация двух видов. Постоянная (длинный опрос по 30 с) идёт, пока её кто-то
+ * держит: открытый экран или служба трансляции без настроенного push. Без держателей
+ * приложение синхронизируется разово: по push от UnifiedPush и изредка из службы.
+ * Так телефон в фоне не держит постоянное соединение с сервером Matrix, его держит
+ * только распределитель push, общий для всех приложений.
+ *
+ * Постоянная синхронизация идёт своим циклом поверх syncOnceV2: цикл syncV2 из SDK
  * завершается на первой сетевой ошибке и сам не возобновляется.
  */
 class MatrixSession(
@@ -83,6 +101,7 @@ class MatrixSession(
     private val scope: CoroutineScope,
 ) {
     sealed interface State {
+        data object Starting : State
         data object LoggedOut : State
         data object Busy : State
         data class Ready(val profile: Profile) : State
@@ -92,7 +111,11 @@ class MatrixSession(
     private val sessionsDir = File(context.applicationContext.filesDir, "sessions")
     private val lock = Mutex()
 
-    private val _state = MutableStateFlow<State>(State.LoggedOut)
+    // Один запрос /sync за раз: параллельные запросы с одним токеном получили бы одни
+    // и те же события дважды.
+    private val syncCall = Mutex()
+
+    private val _state = MutableStateFlow<State>(State.Starting)
     val state: StateFlow<State> = _state.asStateFlow()
 
     private val _sync = MutableStateFlow(SyncStatus())
@@ -101,15 +124,46 @@ class MatrixSession(
     private val _room = MutableStateFlow<RoomStatus?>(null)
     val room: StateFlow<RoomStatus?> = _room.asStateFlow()
 
+    private val _peerBeacon = MutableStateFlow<Beacon.Info?>(null)
+
+    /** beacon_info собеседника из состояния комнаты: идёт ли его трансляция. */
+    val peerBeacon: StateFlow<Beacon.Info?> = _peerBeacon.asStateFlow()
+
+    private val _ownBeacon = MutableStateFlow<Beacon.Info?>(null)
+    val ownBeacon: StateFlow<Beacon.Info?> = _ownBeacon.asStateFlow()
+
+    // Буфер с запасом: подписчики (служба, наблюдатель) пишут в базу и могут
+    // отставать от пачки событий после долгого отсутствия связи.
+    private val _events = MutableSharedFlow<RoomEvent>(extraBufferCapacity = 1024)
+    val events: SharedFlow<RoomEvent> = _events.asSharedFlow()
+
     private var client: Client? = null
     private var syncJob: Job? = null
+    private val syncHolders = MutableStateFlow<Set<String>>(emptySet())
+    private var subscriptions: List<TaskHandle> = emptyList()
+    private var subscribedRoom: String? = null
 
-    private val profile: Profile? get() = (_state.value as? State.Ready)?.profile
+    val profile: Profile? get() = (_state.value as? State.Ready)?.profile
+
+    init {
+        scope.launch {
+            syncHolders.collect { holders -> updateSyncLoop(holders.isNotEmpty()) }
+        }
+    }
+
+    /** Ждёт окончания восстановления сессии при старте процесса. */
+    suspend fun awaitStarted(timeoutMs: Long = 30_000): State =
+        withTimeoutOrNull(timeoutMs) {
+            state.first { it !is State.Starting && it !is State.Busy }
+        } ?: state.value
 
     /** Поднимает клиента из сохранённого профиля. false, если профиля нет или он не поднялся. */
     suspend fun restore(): Boolean = lock.withLock {
-        val p = store.load() ?: return@withLock false
-        _state.value = State.Busy
+        val p = store.load()
+        if (p == null) {
+            _state.value = State.LoggedOut
+            return@withLock false
+        }
         try {
             val c = buildClient(p.homeserverUrl, p.storeDir, p.storeKey)
             c.restoreSession(
@@ -180,6 +234,7 @@ class MatrixSession(
         syncJob = null
         val c = client
         client = null
+        dropSubscriptions()
         try {
             c?.logout()
         } catch (e: Exception) {
@@ -187,6 +242,33 @@ class MatrixSession(
         }
         c?.close()
         forgetLocalSession()
+    }
+
+    /** Включает постоянную синхронизацию от имени держателя (экран, служба). */
+    fun holdSync(holder: String, on: Boolean) {
+        syncHolders.update { if (on) it + holder else it - holder }
+    }
+
+    /**
+     * Разовая синхронизация без ожидания новых событий. Если постоянная уже идёт,
+     * второй запрос не нужен: длинный опрос вернёт события сразу, как они появятся.
+     */
+    suspend fun syncOnce(): Boolean {
+        val c = client ?: return false
+        if (syncJob?.isActive == true) return true
+        return syncCall.withLock {
+            try {
+                doSync(c, 0)
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "разовая синхронизация не удалась", e)
+                _sync.update { it.copy(lastError = e.message ?: e.javaClass.simpleName) }
+                handleAuthError(c, e)
+                false
+            }
+        }
     }
 
     /**
@@ -229,47 +311,90 @@ class MatrixSession(
         return id
     }
 
+    /** Начало трансляции: beacon_info с live=true. Возвращает его с id события. */
+    suspend fun startShare(durationMs: Long): Pair<String, Beacon.Info> {
+        val c = client ?: error("нет сессии")
+        val p = profile ?: error("нет сессии")
+        val roomId = ensureRoom()
+        val now = System.currentTimeMillis()
+        val content = Beacon.infoContent(true, now, durationMs, DESCRIPTION)
+        val id = withEncryptedRoom(c, roomId) { r ->
+            r.sendStateEventRaw(Beacon.INFO_TYPE, p.userId, content.toString(), REQUEST)
+        }
+        val info = Beacon.Info(id, p.userId, true, now, durationMs, DESCRIPTION)
+        _ownBeacon.value = info
+        return roomId to info
+    }
+
+    /** Конец трансляции: тот же beacon_info с live=false, как требует MSC3489. */
+    suspend fun stopShare(roomId: String, startTs: Long, timeoutMs: Long) {
+        val c = client ?: error("нет сессии")
+        val p = profile ?: error("нет сессии")
+        val content = Beacon.infoContent(false, startTs, timeoutMs, DESCRIPTION)
+        val room = c.getRoom(roomId) ?: error("комната $roomId не найдена")
+        room.use { r -> r.sendStateEventRaw(Beacon.INFO_TYPE, p.userId, content.toString(), REQUEST) }
+        _ownBeacon.update { it?.copy(live = false) }
+    }
+
     /**
-     * Отправляет разовую точку сообщением m.location. Возвращает id события.
+     * Отправляет точки трансляции. Одна точка уходит событием m.beacon; если их
+     * накопилось больше, все кроме последней уходят пачками трека, а последняя
+     * отдельным m.beacon, чтобы её видели и другие клиенты Matrix.
      *
      * Перед отправкой проверяется шифрование комнаты: координаты в открытом виде не
      * уходят на сервер ни при каком состоянии комнаты.
      */
-    suspend fun sendStaticLocation(point: GeoPoint, fixTs: Long): String {
+    suspend fun sendFixes(roomId: String, beaconId: String, fixes: List<Fix>) {
+        if (fixes.isEmpty()) return
         val c = client ?: error("нет сессии")
-        val id = profile?.roomId ?: error("комната с собеседником ещё не создана")
-        val room = c.getRoom(id) ?: error("комната $id не найдена")
-        return room.use { r ->
-            check(r.latestEncryptionState() == EncryptionState.ENCRYPTED) {
-                "в комнате $id не включено шифрование"
+        withEncryptedRoom(c, roomId) { r ->
+            fixes.dropLast(1).chunked(Beacon.TRACK_MAX_POINTS).forEach { chunk ->
+                r.sendRaw(Beacon.TRACK_TYPE, Beacon.trackContent(beaconId, chunk).toString(), REQUEST)
             }
-            r.sendRaw("m.room.message", locationContent(point, fixTs).toString())
+            r.sendRaw(Beacon.BEACON_TYPE, Beacon.beaconContent(beaconId, fixes.last()).toString(), REQUEST)
+        }
+    }
+
+    /** Команда собеседнику, шифруется как любое событие комнаты. */
+    suspend fun sendCommand(action: String): String {
+        val c = client ?: error("нет сессии")
+        val roomId = profile?.roomId ?: error("комната с собеседником ещё не создана")
+        val content = Beacon.commandContent(action, UUID.randomUUID().toString())
+        return withEncryptedRoom(c, roomId) { r ->
+            r.sendRaw(Beacon.COMMAND_TYPE, content.toString(), REQUEST)
         }
     }
 
     /**
-     * Точки m.location из комнаты, начиная с момента подписки. SDK отдаёт события уже
-     * расшифрованными. Событие, ключ к которому пришёл позже самого события, сюда не
-     * попадёт: подписка видит только то, что расшифровалось во время синхронизации.
+     * Регистрирует на сервере адрес UnifiedPush. Формат event_id_only: в уведомление
+     * попадают только id комнаты и события, содержимое приложение забирает само
+     * синхронизацией, так что распределитель push не видит даже зашифрованного текста.
      */
-    fun locations(roomId: String): Flow<ReceivedLocation> = callbackFlow {
-        val room = client?.getRoom(roomId)
-        if (room == null) {
-            close()
-            return@callbackFlow
-        }
-        val handle = room.subscribeToMessageLikeEvents(
-            MessageLikeEventType.RoomMessage,
-            object : RoomMessageLikeEventsListener {
-                override fun onEvent(event: RoomMessageLikeEvent) {
-                    parseLocation(event)?.let { trySend(it) }
-                }
-            },
+    suspend fun setPusher(endpoint: String, gatewayUrl: String) {
+        val c = client ?: error("нет сессии")
+        c.setPusher(
+            identifiers = PusherIdentifiers(pushkey = endpoint, appId = PUSH_APP_ID),
+            kind = PusherKind.Http(HttpPusherData(url = gatewayUrl, format = PushFormat.EVENT_ID_ONLY, defaultPayload = null)),
+            appDisplayName = "Matrix Geo",
+            deviceDisplayName = Build.MODEL,
+            profileTag = null,
+            lang = "ru",
+            append = false,
         )
-        awaitClose {
-            handle.cancel()
-            handle.close()
-            room.close()
+    }
+
+    suspend fun deletePusher(endpoint: String) {
+        val c = client ?: return
+        c.deletePusher(PusherIdentifiers(pushkey = endpoint, appId = PUSH_APP_ID))
+    }
+
+    private suspend fun <T> withEncryptedRoom(c: Client, roomId: String, block: suspend (Room) -> T): T {
+        val room = c.getRoom(roomId) ?: error("комната $roomId не найдена")
+        return room.use { r ->
+            check(r.latestEncryptionState() == EncryptionState.ENCRYPTED) {
+                "в комнате $roomId не включено шифрование"
+            }
+            block(r)
         }
     }
 
@@ -280,8 +405,8 @@ class MatrixSession(
         return ClientBuilder()
             .homeserverUrl(homeserverUrl)
             .sqliteStore(SqliteStoreBuilder(data.path, cache.path).key(key))
-            // Обычный /sync: его поддерживает любой сервер, и им же приложение будет
-            // делать разовую синхронизацию после push.
+            // Обычный /sync: его поддерживает любой сервер, и им же приложение
+            // делает разовую синхронизацию после push.
             .slidingSyncVersionBuilder(SlidingSyncVersionBuilder.NONE)
             .autoEnableCrossSigning(true)
             .build()
@@ -291,33 +416,38 @@ class MatrixSession(
         client = c
         _state.value = State.Ready(p)
         _sync.value = SyncStatus()
-        syncJob?.cancel()
-        syncJob = scope.launch { syncLoop(c) }
+        ensureSubscriptions(c)
+        scope.launch {
+            refreshRoom(c)
+            refreshBeacons(c)
+        }
+        updateSyncLoop(syncHolders.value.isNotEmpty())
+    }
+
+    private fun updateSyncLoop(wanted: Boolean) {
+        val c = client
+        if (wanted && c != null) {
+            if (syncJob?.isActive != true) {
+                syncJob = scope.launch { syncLoop(c) }
+                _sync.update { it.copy(continuous = true) }
+            }
+        } else {
+            syncJob?.cancel()
+            syncJob = null
+            _sync.update { it.copy(continuous = false) }
+        }
     }
 
     private suspend fun syncLoop(c: Client) {
         var backoffMs = MIN_BACKOFF_MS
         while (currentCoroutineContext().isActive) {
             try {
-                val r = c.syncOnceV2(SyncSettingsV2(timeoutMs = SYNC_TIMEOUT_MS.toULong()))
+                syncCall.withLock { doSync(c, SYNC_TIMEOUT_MS) }
                 backoffMs = MIN_BACKOFF_MS
-                _sync.value = SyncStatus(lastOkAt = System.currentTimeMillis())
-                acceptPeerInvites(c, r.rooms.invited)
-                refreshRoom(c)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (e is ClientException.MatrixApi && e.code == "M_UNKNOWN_TOKEN") {
-                    // Токен отозван на сервере: повторять бессмысленно, нужен новый вход.
-                    Log.w(TAG, "токен отозван сервером", e)
-                    lock.withLock {
-                        client = null
-                        c.close()
-                        forgetLocalSession()
-                        _state.value = State.Failed("Сервер отозвал сессию, нужен новый вход")
-                    }
-                    return
-                }
+                if (handleAuthError(c, e)) return
                 // Разброс задержки, чтобы клиенты после общего сбоя сервера не
                 // возвращались все в одну секунду.
                 val wait = backoffMs + Random.nextLong(backoffMs / 5 + 1)
@@ -332,6 +462,32 @@ class MatrixSession(
                 backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
             }
         }
+    }
+
+    private suspend fun doSync(c: Client, timeoutMs: Long) {
+        val r = c.syncOnceV2(SyncSettingsV2(timeoutMs = timeoutMs.toULong()))
+        _sync.update {
+            it.copy(lastOkAt = System.currentTimeMillis(), lastError = null, failuresInRow = 0, nextRetryAt = null)
+        }
+        acceptPeerInvites(c, r.rooms.invited)
+        refreshRoom(c)
+        refreshBeacons(c)
+    }
+
+    /** true, если сессия отозвана и клиент закрыт: повторять бессмысленно, нужен новый вход. */
+    private suspend fun handleAuthError(c: Client, e: Exception): Boolean {
+        if (e !is ClientException.MatrixApi || e.code != "M_UNKNOWN_TOKEN") return false
+        Log.w(TAG, "токен отозван сервером", e)
+        lock.withLock {
+            if (client === c) {
+                client = null
+                dropSubscriptions()
+                c.close()
+                forgetLocalSession()
+                _state.value = State.Failed("Сервер отозвал сессию, нужен новый вход")
+            }
+        }
+        return true
     }
 
     /**
@@ -386,18 +542,102 @@ class MatrixSession(
         }
     }
 
+    private suspend fun refreshBeacons(c: Client) {
+        val p = profile ?: return
+        val id = p.roomId ?: return
+        val events = try {
+            c.getRoom(id)?.use { it.stateEvents(StateEventType.BeaconInfo) } ?: return
+        } catch (e: Exception) {
+            Log.w(TAG, "beacon_info не прочитан", e)
+            return
+        }
+        fun pick(user: String) = events.firstOrNull { it.stateKey == user }
+            ?.let { Beacon.parseInfo(it.eventId, it.sender, it.contentJson) }
+        _peerBeacon.value = pick(p.peerUserId)
+        pick(p.userId)?.let { _ownBeacon.value = it }
+    }
+
+    /**
+     * Подписки на события комнаты ставятся до первой синхронизации: SDK отдаёт
+     * подписчику только то, что пришло и расшифровалось после подписки.
+     */
+    private fun ensureSubscriptions(c: Client) {
+        val roomId = profile?.roomId
+        if (roomId == subscribedRoom) return
+        dropSubscriptions()
+        if (roomId == null) return
+        val room = c.getRoom(roomId) ?: return
+        val types = listOf(
+            MessageLikeEventType.Beacon,
+            MessageLikeEventType.RoomMessage,
+            messageLikeEventTypeFromString(Beacon.TRACK_TYPE),
+            messageLikeEventTypeFromString(Beacon.COMMAND_TYPE),
+        )
+        subscriptions = room.use { r ->
+            types.map { t -> r.subscribeToMessageLikeEvents(t, Listener()) }
+        }
+        subscribedRoom = roomId
+    }
+
+    private inner class Listener : RoomMessageLikeEventsListener {
+        override fun onEvent(event: RoomMessageLikeEvent) {
+            val content = try {
+                JSONObject(event.contentJson)
+            } catch (e: Exception) {
+                return
+            }
+            val info = event.encryptionInfo
+            _events.tryEmit(
+                RoomEvent(
+                    type = typeOf(event, content),
+                    eventId = event.eventId,
+                    sender = event.sender,
+                    senderDevice = info?.senderDeviceId,
+                    serverTs = event.timestamp.toLong(),
+                    contentJson = event.contentJson,
+                    encrypted = info != null,
+                    verified = info?.shieldStateStrict is ShieldState.None,
+                ),
+            )
+        }
+    }
+
+    // Тип события приходит вариантом перечисления, а не строкой; свои типы
+    // различаются по полям содержимого.
+    private fun typeOf(e: RoomMessageLikeEvent, content: JSONObject): String = when (e.eventType) {
+        MessageLikeEventType.Beacon -> Beacon.BEACON_TYPE
+        MessageLikeEventType.RoomMessage -> "m.room.message"
+        else -> when {
+            content.has("points") -> Beacon.TRACK_TYPE
+            content.has("action") -> Beacon.COMMAND_TYPE
+            else -> "unknown"
+        }
+    }
+
+    private fun dropSubscriptions() {
+        subscriptions.forEach {
+            it.cancel()
+            it.close()
+        }
+        subscriptions = emptyList()
+        subscribedRoom = null
+    }
+
     private fun rememberRoom(roomId: String) {
         val p = profile ?: return
         if (p.roomId == roomId) return
         val updated = p.copy(roomId = roomId)
         store.save(updated)
         _state.value = State.Ready(updated)
+        client?.let { ensureSubscriptions(it) }
     }
 
     private fun forgetLocalSession() {
         store.load()?.let { File(sessionsDir, it.storeDir).deleteRecursively() }
         store.clear()
         _room.value = null
+        _peerBeacon.value = null
+        _ownBeacon.value = null
         _sync.value = SyncStatus()
         _state.value = State.LoggedOut
     }
@@ -406,47 +646,16 @@ class MatrixSession(
         sessionsDir.listFiles()?.filter { it.name != keep }?.forEach { it.deleteRecursively() }
     }
 
-    private fun locationContent(p: GeoPoint, fixTs: Long): JSONObject {
-        val uri = GeoUri.format(p)
-        val body = "Местоположение: $uri"
-        // Поля m.location из спецификации дублируются полями MSC3488: только в них
-        // есть время снятия точки.
-        return JSONObject()
-            .put("msgtype", "m.location")
-            .put("body", body)
-            .put("geo_uri", uri)
-            .put("org.matrix.msc1767.text", body)
-            .put("org.matrix.msc3488.location", JSONObject().put("uri", uri))
-            .put("org.matrix.msc3488.asset", JSONObject().put("type", "m.self"))
-            .put("org.matrix.msc3488.ts", fixTs)
-    }
-
-    private fun parseLocation(e: RoomMessageLikeEvent): ReceivedLocation? {
-        val content = try {
-            JSONObject(e.contentJson)
-        } catch (ex: Exception) {
-            return null
-        }
-        if (content.optString("msgtype") != "m.location") return null
-        val uri = content.optJSONObject("org.matrix.msc3488.location")?.optString("uri")
-            ?.takeIf { it.isNotEmpty() }
-            ?: content.optString("geo_uri")
-        val point = GeoUri.parse(uri) ?: return null
-        return ReceivedLocation(
-            eventId = e.eventId,
-            sender = e.sender,
-            senderDevice = e.encryptionInfo?.senderDeviceId,
-            point = point,
-            fixTs = if (content.has("org.matrix.msc3488.ts")) content.optLong("org.matrix.msc3488.ts") else null,
-            serverTs = e.timestamp.toLong(),
-            encrypted = e.encryptionInfo != null,
-        )
-    }
-
     private companion object {
         const val TAG = "MatrixSession"
         const val SYNC_TIMEOUT_MS = 30_000L
         const val MIN_BACKOFF_MS = 1_000L
         const val MAX_BACKOFF_MS = 60_000L
+        const val PUSH_APP_ID = "org.matrixgeo"
+        const val DESCRIPTION = "Matrix Geo"
+
+        // Свои повторы у очереди точек: повтор внутри SDK без предела держал бы
+        // отправку, пока сети нет, и очередь не узнала бы о сбое.
+        val REQUEST = RequestConfigOverride(retryLimit = 1u, timeout = 30_000u)
     }
 }

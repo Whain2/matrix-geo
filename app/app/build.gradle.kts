@@ -58,6 +58,10 @@ dependencies {
     implementation(libs.compose.material3)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.matrix.sdk.android)
+    implementation(libs.androidx.lifecycle.process)
+    implementation(libs.microg.location)
+    implementation(libs.unifiedpush.connector)
 
     testImplementation(libs.junit)
+    testImplementation(libs.org.json)
 }

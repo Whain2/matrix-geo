@@ -8,6 +8,10 @@ lifecycle = "2.11.1"
 coroutines = "1.11.0"
 # matrix-rust-sdk выходит почти каждую неделю и меняет API, версия обновляется только вручную.
 matrixSdk = "26.12.15"
+# Клиентская библиотека microG: тот же API com.google.android.gms.location, что у Google,
+# но подключается и к microG, и к сервисам Google.
+microgLocation = "0.3.14.250932"
+unifiedpush = "3.3.6"
 
 [libraries]
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
@@ -20,7 +24,11 @@ compose-material3 = { module = "androidx.compose.material3:material3" }
 compose-ui-tooling-preview = { module = "androidx.compose.ui:ui-tooling-preview" }
 kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
 matrix-sdk-android = { module = "org.matrix.rustcomponents:sdk-android", version.ref = "matrixSdk" }
+androidx-lifecycle-process = { module = "androidx.lifecycle:lifecycle-process", version.ref = "lifecycle" }
+microg-location = { module = "org.microg.gms:play-services-location", version.ref = "microgLocation" }
+unifiedpush-connector = { module = "org.unifiedpush.android:connector", version.ref = "unifiedpush" }
 junit = { module = "junit:junit", version = "4.13.2" }
+org-json = { module = "org.json:json", version = "20261213" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

@@ -1,38 +1,37 @@
 package org.matrixgeo.ui
 
-import android.annotation.SuppressLint
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.matrixgeo.GeoApp
-import org.matrixgeo.location.OneShotLocation
-import org.matrixgeo.matrix.GeoPoint
+import org.matrixgeo.data.TrackPoint
+import org.matrixgeo.matrix.Beacon
 import org.matrixgeo.matrix.MatrixSession
-import org.matrixgeo.matrix.ReceivedLocation
 import org.matrixgeo.matrix.Role
+import org.matrixgeo.share.ShareService
+import org.matrixgeo.share.Strategy
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
-    val session: MatrixSession = (app as GeoApp).matrix
+    private val geo = app as GeoApp
+    val session: MatrixSession = geo.matrix
+    val push = geo.push
 
     private val _actionStatus = MutableStateFlow<String?>(null)
     val actionStatus: StateFlow<String?> = _actionStatus.asStateFlow()
 
-    private val _received = MutableStateFlow<List<ReceivedLocation>>(emptyList())
-    val received: StateFlow<List<ReceivedLocation>> = _received.asStateFlow()
-
-    init {
-        observeRoom()
-    }
+    /** Последние точки собеседника из базы, новые первыми. */
+    val track: StateFlow<List<TrackPoint>> = geo.db.changes
+        .map { withContext(Dispatchers.IO) { geo.db.latestTrack(TRACK_LIMIT) } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     fun login(homeserver: String, user: String, password: String, role: Role, peer: String) {
         viewModelScope.launch {
@@ -42,22 +41,33 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun logout() {
         viewModelScope.launch {
+            if (ShareService.status.value.active) ShareService.stop(getApplication())
+            push.unregisterForLogout()
             session.logout()
-            _received.value = emptyList()
+            withContext(Dispatchers.IO) { geo.db.clearAll() }
             _actionStatus.value = null
         }
     }
 
     fun ensureRoom() = runAction("Комната") { "готова: ${session.ensureRoom()}" }
 
-    /** Вызывается только после того, как экран получил разрешение на геолокацию. */
-    @SuppressLint("MissingPermission")
-    fun sendCurrentLocation() = runAction("Точка") {
-        val loc = OneShotLocation.current(getApplication())
-            ?: error("местоположение не определилось за 30 с")
-        val point = GeoPoint(loc.latitude, loc.longitude, if (loc.hasAccuracy()) loc.accuracy.toDouble() else null)
-        val eventId = session.sendStaticLocation(point, loc.time)
-        "отправлена, событие $eventId"
+    fun startShare(durationMs: Long, strategy: Strategy) {
+        _actionStatus.value = null
+        ShareService.start(getApplication(), durationMs, strategy)
+    }
+
+    fun stopShare() = ShareService.stop(getApplication())
+
+    fun locateNow() = runAction("Запрос точки") {
+        "отправлен, событие ${session.sendCommand(Beacon.CMD_LOCATE_NOW)}"
+    }
+
+    fun notice(text: String) {
+        _actionStatus.value = text
+    }
+
+    fun clearTrack() {
+        viewModelScope.launch(Dispatchers.IO) { geo.db.clearTrack() }
     }
 
     private fun runAction(name: String, block: suspend () -> String) {
@@ -71,18 +81,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    @OptIn(ExperimentalCoroutinesApi::class)
-    private fun observeRoom() {
-        viewModelScope.launch {
-            session.state
-                .map { (it as? MatrixSession.State.Ready)?.profile?.roomId }
-                .distinctUntilChanged()
-                .flatMapLatest { id -> if (id == null) emptyFlow() else session.locations(id) }
-                .collect { loc -> _received.update { (listOf(loc) + it).take(MAX_SHOWN) } }
-        }
-    }
-
     private companion object {
-        const val MAX_SHOWN = 50
+        const val TRACK_LIMIT = 500
     }
 }
