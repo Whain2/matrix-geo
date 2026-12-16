@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.PowerManager
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -24,6 +25,7 @@ import org.matrixgeo.matrix.Role
 import org.matrixgeo.matrix.Profile
 import org.unifiedpush.android.connector.FailedReason
 import org.unifiedpush.android.connector.UnifiedPush
+import java.util.concurrent.atomic.AtomicInteger
 
 data class PushState(
     val distributors: List<String> = emptyList(),
@@ -54,6 +56,10 @@ class PushController(private val app: GeoApp) {
     private val wakeLock = app.getSystemService(PowerManager::class.java)
         .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "matrixgeo:push")
         .apply { setReferenceCounted(false) }
+
+    // Синхронизаций по push может идти несколько сразу, а wake lock без счёта
+    // ссылок снимается первым же release. Отпускает его последняя закончившаяся.
+    private val pushSyncs = AtomicInteger()
 
     private val _state = MutableStateFlow(
         PushState(
@@ -156,12 +162,13 @@ class PushController(private val app: GeoApp) {
         Log.i(TAG, "push о событии $eventId")
         if (!eventId.isNullOrEmpty()) app.observer.onPushed(eventId)
         _state.update { it.copy(lastPushAt = System.currentTimeMillis(), pushes = it.pushes + 1) }
+        pushSyncs.incrementAndGet()
         wakeLock.acquire(PUSH_WAKELOCK_MS)
         app.scope.launch {
             try {
                 if (app.matrix.awaitStarted() is MatrixSession.State.Ready) app.matrix.syncOnce()
             } finally {
-                if (wakeLock.isHeld) wakeLock.release()
+                if (pushSyncs.decrementAndGet() == 0 && wakeLock.isHeld) wakeLock.release()
             }
         }
     }
@@ -200,6 +207,8 @@ class PushController(private val app: GeoApp) {
                     Log.w(TAG, "правило push для beacon_info не задано", e)
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "pusher не зарегистрирован", e)
             _state.update { it.copy(error = "Pusher не зарегистрирован: ${e.message}") }

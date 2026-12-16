@@ -37,7 +37,7 @@ import org.matrixgeo.ui.MainActivity
  * комнаты, а matrix-rust-sdk не даёт ни задать фильтр, ни дочитать пропуск для
  * своих типов событий. Поэтому после обрыва связи наблюдатель сверяет id событий из
  * push с тем, что пришло синхронизацией, и недостающее просит у отправителя
- * командой send_track: тот повторяет трек одной пачкой.
+ * командой send_track: тот повторяет трек с нужного времени пачками трека.
  *
  * Пока трансляция идёт, будильник проверяет, что точки не замолчали дольше
  * SILENCE_MS. Перед предупреждением наблюдатель сам синхронизируется: если не
@@ -146,9 +146,28 @@ class ObserverController(private val app: GeoApp) {
 
     /** Срабатывание будильника молчания: синхронизация, проверка, предупреждение. */
     suspend fun checkSilence() {
-        if (app.matrix.awaitStarted() !is MatrixSession.State.Ready) return
+        // Повторная проверка взводится до всего остального: если сессия не
+        // поднимется или проверку прервёт срок приёмника, сторож не пропадёт до
+        // следующей точки. armSilenceCheck в конце заменит этот будильник.
+        app.getSystemService(AlarmManager::class.java).setAndAllowWhileIdle(
+            AlarmManager.RTC_WAKEUP,
+            System.currentTimeMillis() + SILENCE_RECHECK_MIN_MS,
+            silenceIntent(),
+        )
+        when (app.matrix.awaitStarted(SILENCE_START_WAIT_MS)) {
+            is MatrixSession.State.Ready -> Unit
+            // Без сессии проверять нечего, и повторять проверку незачем.
+            is MatrixSession.State.LoggedOut, is MatrixSession.State.Failed -> {
+                app.getSystemService(AlarmManager::class.java).cancel(silenceIntent())
+                return
+            }
+            else -> return
+        }
         val p = app.matrix.profile ?: return
-        if (p.role != Role.OBSERVER) return
+        if (p.role != Role.OBSERVER) {
+            armSilenceCheck()
+            return
+        }
         val synced = withTimeoutOrNull(SILENCE_SYNC_TIMEOUT_MS) { app.matrix.syncOnce() } == true
         val now = System.currentTimeMillis()
         val beacon = app.matrix.peerBeacon.value
@@ -351,7 +370,8 @@ class ObserverController(private val app: GeoApp) {
         // отправителя растягивает интервал до 9. 15 минут без точек - уже не задержка.
         const val SILENCE_MS = 15 * 60_000L
         private const val SILENCE_RECHECK_MIN_MS = 60_000L
-        private const val SILENCE_SYNC_TIMEOUT_MS = 20_000L
+        private const val SILENCE_START_WAIT_MS = 10_000L
+        private const val SILENCE_SYNC_TIMEOUT_MS = 12_000L
         private const val KEY_SILENCE_FOR = "silence_for"
         private const val KEY_HISTORY_DAYS = "history_days"
         private const val KEY_PRUNED_AT = "pruned_at"

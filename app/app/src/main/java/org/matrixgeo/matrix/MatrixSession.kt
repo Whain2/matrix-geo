@@ -6,6 +6,7 @@ import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -21,6 +22,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.matrix.rustcomponents.sdk.Action
@@ -189,12 +191,12 @@ class MatrixSession(
 
     /** Поднимает клиента из сохранённого профиля. false, если профиля нет или он не поднялся. */
     suspend fun restore(): Boolean = lock.withLock {
-        val p = store.load()
-        if (p == null) {
-            _state.value = State.LoggedOut
-            return@withLock false
-        }
         try {
+            val p = store.load()
+            if (p == null) {
+                _state.value = State.LoggedOut
+                return@withLock false
+            }
             val c = buildClient(p.homeserverUrl, p.storeDir, p.storeKey)
             c.restoreSession(
                 Session(
@@ -253,10 +255,15 @@ class MatrixSession(
         } catch (e: Exception) {
             Log.e(TAG, "вход не удался", e)
             // Устройство уже создано на сервере: без выхода оно висело бы в списке
-            // сеансов, и отправитель шифровал бы точки и для него.
-            if (loggedIn) runCatching { c?.logout() }
+            // сеансов, и отправитель шифровал бы точки и для него. Выход нужен и
+            // при отмене входа, поэтому идёт вне отмены.
+            if (loggedIn) withContext(NonCancellable) { runCatching { c?.logout() } }
             c?.close()
             File(sessionsDir, dirName).deleteRecursively()
+            if (e is CancellationException) {
+                _state.value = State.LoggedOut
+                throw e
+            }
             val why = if (e is RecoveryException) "ключ восстановления не подошёл (${e.message})" else e.message
             _state.value = State.Failed("Вход не удался: $why")
         }
@@ -602,11 +609,20 @@ class MatrixSession(
         _state.value = State.Ready(p)
         _sync.value = SyncStatus()
         ensureSubscriptions(c)
+        // Вызовы SDK бросают ClientException, а исключение, не пойманное в launch,
+        // роняет весь процесс вместе с идущей трансляцией. Состояние комнаты
+        // обновит следующая синхронизация.
         scope.launch {
-            verification.attach(c, p.peerUserId)
-            refreshRoom(c)
-            refreshBeacons(c)
-            _recovery.value = knownRecoveryState(c.encryption())
+            try {
+                verification.attach(c, p.peerUserId)
+                refreshRoom(c)
+                refreshBeacons(c)
+                _recovery.value = knownRecoveryState(c.encryption())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "состояние после входа не прочитано", e)
+            }
         }
         updateSyncLoop(syncHolders.value.isNotEmpty())
     }
@@ -800,7 +816,10 @@ class MatrixSession(
                 return
             }
             val info = event.encryptionInfo
-            _events.tryEmit(
+            // Подписчик, отставший на весь буфер, теряет событие. Если id события
+            // пришёл в push, наблюдатель заметит пропуск и дозапросит трек; в
+            // остальных случаях пропуск виден только в журнале.
+            val accepted = _events.tryEmit(
                 RoomEvent(
                     type = typeOf(event, content),
                     eventId = event.eventId,
@@ -812,6 +831,7 @@ class MatrixSession(
                     verified = info?.shieldStateStrict is ShieldState.None,
                 ),
             )
+            if (!accepted) Log.w(TAG, "событие ${event.eventId} потеряно: буфер подписчиков полон")
         }
     }
 

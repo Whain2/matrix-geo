@@ -10,7 +10,7 @@ object Fmt {
 
     fun dateTime(ms: Long): String = SimpleDateFormat("dd.MM HH:mm:ss", Locale.ROOT).format(Date(ms))
 
-    /** "12 с назад", "5 мин назад", "2 ч назад". */
+    /** "12 с назад", "5 мин назад", "2 ч 5 мин назад". */
     fun ago(ms: Long, now: Long = System.currentTimeMillis()): String {
         val s = ((now - ms) / 1000).coerceAtLeast(0)
         return when {

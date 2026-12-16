@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -159,6 +160,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _actionStatus.value = "$name: выполняется"
             _actionStatus.value = try {
                 "$name: ${block()}"
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 "$name: ошибка: ${e.message ?: e.javaClass.simpleName}"
             }

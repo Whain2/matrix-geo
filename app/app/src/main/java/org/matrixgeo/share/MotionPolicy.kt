@@ -109,11 +109,6 @@ class MotionPolicy(
         return best
     }
 
-    /** Отправка, сделанная мимо onFix (например, после перезапуска службы). */
-    fun markSent(fix: Fix) {
-        lastSent = fix
-    }
-
     fun onFix(fix: Fix): Decision {
         if (strategy == Strategy.CONTINUOUS) {
             lastSent = fix

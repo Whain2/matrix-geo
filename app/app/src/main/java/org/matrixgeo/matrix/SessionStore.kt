@@ -4,10 +4,12 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Log
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
 import java.security.KeyStore
 import java.util.Base64
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -45,13 +47,23 @@ data class Profile(
 class SessionStore(context: Context) {
     private val file = File(context.noBackupFilesDir, "profile.bin")
 
+    /**
+     * Профиль или null, если его нет. Файл удаляется, только когда он точно
+     * нечитаем: не сошёлся тег AES-GCM (файл повреждён или ключ в Keystore
+     * пересоздан) или содержимое не разбирается. Сбой самого Keystore уходит
+     * исключением: он бывает разовым, а удалённый профиль означает новый вход и
+     * новое устройство.
+     */
     fun load(): Profile? {
         if (!file.exists()) return null
         return try {
             fromJson(JSONObject(String(decrypt(file.readBytes()), Charsets.UTF_8)))
         } catch (e: Exception) {
-            // Повреждённый файл или файл без ключа в Keystore не расшифровать ничем,
-            // остаётся только войти заново.
+            if (e !is AEADBadTagException && e !is JSONException && e !is IllegalArgumentException &&
+                e !is IndexOutOfBoundsException
+            ) {
+                throw e
+            }
             Log.w(TAG, "профиль не читается, удаляется", e)
             file.delete()
             null

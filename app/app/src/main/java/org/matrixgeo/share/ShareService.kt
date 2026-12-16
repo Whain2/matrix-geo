@@ -57,6 +57,7 @@ import org.matrixgeo.matrix.Fix
 import org.matrixgeo.matrix.GeoPoint
 import org.matrixgeo.matrix.MatrixSession
 import org.matrixgeo.ui.MainActivity
+import java.util.concurrent.atomic.AtomicInteger
 
 data class ShareStatus(
     val active: Boolean = false,
@@ -103,6 +104,11 @@ class ShareService : Service() {
     // Отдельный от отправки: wake lock без счёта ссылок, и отправка, закончив, сняла
     // бы его посреди окна точного запроса.
     private lateinit var burstLock: PowerManager.WakeLock
+
+    // Номер последнего окна точного запроса. Отменённое окно доходит до finally
+    // позже, чем следующее возьмёт wake lock, и отпускать его вправе только
+    // последнее окно.
+    private val burstSeq = AtomicInteger()
 
     @Volatile
     private var lastQueuedAt = 0L
@@ -368,6 +374,7 @@ class ShareService : Service() {
      */
     private fun burst(windowMs: Long, force: Boolean) {
         if (force) synchronized(this) { policy.forceNext() }
+        val seq = burstSeq.incrementAndGet()
         burstLock.acquire(windowMs + 5_000)
         spec.value = BURST
         burstJob?.cancel()
@@ -380,7 +387,7 @@ class ShareService : Service() {
                 spec.value = policy.request()
                 updateMotionTrigger()
             } finally {
-                if (burstLock.isHeld) burstLock.release()
+                if (burstSeq.get() == seq && burstLock.isHeld) burstLock.release()
             }
         }
     }

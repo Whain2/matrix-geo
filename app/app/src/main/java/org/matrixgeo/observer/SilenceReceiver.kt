@@ -17,7 +17,9 @@ class SilenceReceiver : BroadcastReceiver() {
         val done = goAsync()
         app.scope.launch {
             try {
-                // goAsync даёт приёмнику не больше 30 с.
+                // Срок приёмника после goAsync зависит от очереди рассылки, на
+                // него рассчитаны ожидания внутри проверки. Повторную проверку
+                // checkSilence взводит первой, поэтому обрыв по сроку не теряет сторожа.
                 withTimeoutOrNull(TIMEOUT_MS) { app.observer.checkSilence() }
             } finally {
                 done.finish()
