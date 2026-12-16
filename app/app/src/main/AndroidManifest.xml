@@ -15,12 +15,12 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
-    <!-- Клиентская библиотека microG проверяет пакеты сервисов по имени, а с Android 11
-         чужие пакеты без объявления в queries не видны, и библиотека считает, что
-         сервисов нет. -->
+    <!-- Пакеты microG ищутся по имени, а с Android 11 чужие пакеты без объявления в
+         queries не видны, и приложение решило бы, что сервисов нет. -->
     <queries>
         <package android:name="com.google.android.gms" />
         <package android:name="org.microg.gms" />
+        <package android:name="app.revanced.android.gms" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="geo" />

@@ -18,6 +18,7 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "0.1.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildFeatures {
@@ -48,7 +49,36 @@ android {
     }
 }
 
+// Чтобы принимать и GmsCore от ReVanced, MultiConnectionKeeper из play-services-base
+// заменён своей копией (src/main/java/org/microg/gms/common), а исходный класс
+// вырезается из AAR: два класса с одним именем сборка не пропустит. Зависимости
+// play-services-base приходят и через play-services-basement.
+val microgBase: Configuration by configurations.creating { isTransitive = false }
+val microgBaseVersion = libs.versions.microgLocation.get()
+val microgBaseAar = layout.buildDirectory.dir("microg-base")
+
+val microgBaseClasses = tasks.register<Zip>("microgBaseClasses") {
+    from(provider { zipTree(zipTree(microgBase.singleFile).matching { include("classes.jar") }.singleFile) }) {
+        exclude("org/microg/gms/common/MultiConnectionKeeper.class", "org/microg/gms/common/MultiConnectionKeeper$*.class")
+    }
+    archiveFileName = "classes.jar"
+    destinationDirectory = microgBaseAar.map { it.dir("classes") }
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
+}
+
+val microgBaseStripped = tasks.register<Zip>("microgBaseStripped") {
+    from(provider { zipTree(microgBase.singleFile) }) { exclude("classes.jar") }
+    from(microgBaseClasses)
+    archiveFileName = "play-services-base-$microgBaseVersion-stripped.aar"
+    destinationDirectory = microgBaseAar
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
+}
+
 dependencies {
+    microgBase("org.microg.gms:play-services-base:$microgBaseVersion@aar")
+
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.compose)
@@ -59,10 +89,15 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.matrix.sdk.android)
     implementation(libs.androidx.lifecycle.process)
-    implementation(libs.microg.location)
+    implementation(libs.microg.location) {
+        exclude(group = "org.microg.gms", module = "play-services-base")
+    }
+    implementation(files(microgBaseStripped))
     implementation(libs.unifiedpush.connector)
     implementation(libs.maplibre.android)
 
     testImplementation(libs.junit)
     testImplementation(libs.org.json)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.ext.junit)
 }
