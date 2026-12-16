@@ -20,6 +20,20 @@ class BeaconTest {
     }
 
     @Test
+    fun batteryTravelsInBeaconAndTrack() {
+        val charged = fix.copy(battery = 57)
+        assertEquals(57, Beacon.parseBeacon(Beacon.beaconContent("\$info", charged).toString())!!.fixes.single().battery)
+        val track = Beacon.parseTrack(Beacon.trackContent("\$info", listOf(charged, fix)).toString())!!
+        assertEquals(listOf(57, null), track.fixes.map { it.battery })
+    }
+
+    @Test
+    fun beaconWithoutBatteryHasNoBatteryField() {
+        assertFalse(Beacon.beaconContent("\$info", fix).has(Beacon.BATTERY_KEY))
+        assertNull(Beacon.parseBeacon(Beacon.beaconContent("\$info", fix).toString())!!.fixes.single().battery)
+    }
+
+    @Test
     fun beaconHasReferenceRelationAsMsc3672Requires() {
         val c = Beacon.beaconContent("\$info", fix)
         assertEquals("m.reference", c.getJSONObject("m.relates_to").getString("rel_type"))

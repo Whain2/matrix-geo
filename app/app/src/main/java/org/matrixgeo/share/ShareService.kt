@@ -16,6 +16,7 @@ import android.hardware.TriggerEventListener
 import android.location.Location
 import android.net.ConnectivityManager
 import android.net.Network
+import android.os.BatteryManager
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
@@ -323,6 +324,7 @@ class ShareService : Service() {
         val fix = Fix(
             GeoPoint(loc.latitude, loc.longitude, if (loc.hasAccuracy()) loc.accuracy.toDouble() else null),
             if (loc.time > 0) loc.time else now,
+            batteryLevel(),
         )
         if (now >= rec.expiresAt) {
             scope.launch { end(sendStop = true) }
@@ -337,6 +339,12 @@ class ShareService : Service() {
         _status.update { it.copy(lastFix = fix, mode = policy.mode) }
         if (decision.send) enqueue(rec, decision.sendFix ?: fix)
     }
+
+    // Система держит уровень заряда готовым: чтение не будит ни датчики, ни радио.
+    private fun batteryLevel(): Int? =
+        getSystemService(BatteryManager::class.java)
+            .getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            .takeIf { it in 0..100 }
 
     private fun enqueue(rec: ShareRecord, fix: Fix) {
         lastQueuedAt = System.currentTimeMillis()

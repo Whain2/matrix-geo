@@ -26,8 +26,12 @@ object Beacon {
     // Повторить отправленный трек новее since: наблюдатель пропустил события.
     const val CMD_SEND_TRACK = "send_track"
 
-    // Предел размера события в Matrix 64 КиБ, точка в пачке занимает около 80 байт.
+    // Предел размера события в Matrix 64 КиБ, точка в пачке занимает около 90 байт.
     const val TRACK_MAX_POINTS = 300
+
+    // Заряд батареи отправителя в процентах. Своё поле рядом со стандартными:
+    // клиенты, которые его не знают, точку всё равно показывают.
+    const val BATTERY_KEY = "org.matrixgeo.battery"
 
     fun infoContent(live: Boolean, startTs: Long, timeoutMs: Long, description: String): JSONObject =
         JSONObject()
@@ -45,11 +49,15 @@ object Beacon {
             )
             .put("org.matrix.msc3488.location", JSONObject().put("uri", GeoUri.format(fix.point)))
             .put("org.matrix.msc3488.ts", fix.ts)
+            .apply { fix.battery?.let { put(BATTERY_KEY, it) } }
 
     fun trackContent(beaconInfoId: String, fixes: List<Fix>): JSONObject {
         val points = JSONArray()
         fixes.forEach { f ->
-            points.put(JSONObject().put("uri", GeoUri.format(f.point)).put("ts", f.ts))
+            points.put(
+                JSONObject().put("uri", GeoUri.format(f.point)).put("ts", f.ts)
+                    .apply { f.battery?.let { put("battery", it) } },
+            )
         }
         return JSONObject()
             .put(
@@ -104,7 +112,7 @@ object Beacon {
         val uri = c.optJSONObject("org.matrix.msc3488.location")?.optString("uri") ?: return null
         val point = GeoUri.parse(uri) ?: return null
         val ts = c.optLong("org.matrix.msc3488.ts", 0L).takeIf { it > 0 } ?: return null
-        return Parsed(relatesTo(c), listOf(Fix(point, ts)))
+        return Parsed(relatesTo(c), listOf(Fix(point, ts, battery(c, BATTERY_KEY))))
     }
 
     fun parseTrack(json: String): Parsed? {
@@ -118,7 +126,7 @@ object Beacon {
             val o = arr.optJSONObject(i) ?: return@mapNotNull null
             val p = GeoUri.parse(o.optString("uri")) ?: return@mapNotNull null
             val ts = o.optLong("ts", 0L).takeIf { it > 0 } ?: return@mapNotNull null
-            Fix(p, ts)
+            Fix(p, ts, battery(o, "battery"))
         }
         if (fixes.isEmpty()) return null
         return Parsed(relatesTo(c), fixes)
@@ -136,9 +144,12 @@ object Beacon {
         return Command(action, c.optString("request_id"), c.optLong("since", -1).takeIf { it >= 0 })
     }
 
+    private fun battery(o: JSONObject, key: String): Int? =
+        o.optInt(key, -1).takeIf { it in 0..100 }
+
     private fun relatesTo(c: JSONObject): String? =
         c.optJSONObject("m.relates_to")?.optString("event_id")?.takeIf { it.isNotEmpty() }
 }
 
-/** Определение местоположения: точка и время снятия по часам телефона. */
-data class Fix(val point: GeoPoint, val ts: Long)
+/** Определение местоположения: точка, время снятия по часам телефона и заряд батареи в процентах. */
+data class Fix(val point: GeoPoint, val ts: Long, val battery: Int? = null)

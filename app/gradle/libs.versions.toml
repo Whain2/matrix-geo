@@ -12,6 +12,8 @@ matrixSdk = "26.12.15"
 # но подключается и к microG, и к сервисам Google.
 microgLocation = "0.3.14.250932"
 unifiedpush = "3.3.6"
+# Карта без сервисов Google.
+maplibre = "13.8.0"
 
 [libraries]
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
@@ -27,6 +29,7 @@ matrix-sdk-android = { module = "org.matrix.rustcomponents:sdk-android", version
 androidx-lifecycle-process = { module = "androidx.lifecycle:lifecycle-process", version.ref = "lifecycle" }
 microg-location = { module = "org.microg.gms:play-services-location", version.ref = "microgLocation" }
 unifiedpush-connector = { module = "org.unifiedpush.android:connector", version.ref = "unifiedpush" }
+maplibre-android = { module = "org.maplibre.gl:android-sdk-opengl", version.ref = "maplibre" }
 junit = { module = "junit:junit", version = "4.13.2" }
 org-json = { module = "org.json:json", version = "20261213" }
 

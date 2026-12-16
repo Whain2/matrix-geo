@@ -2,6 +2,7 @@ package org.matrixgeo.data
 
 import android.content.ContentValues
 import android.content.Context
+import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,7 +41,7 @@ data class TrackPoint(
  * хранит сутки в sent: по ним он повторяет трек наблюдателю, который пропустил
  * события, пока был без сети.
  */
-class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 2) {
+class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 3) {
     private val _changes = MutableStateFlow(0L)
 
     /** Счётчик изменений: экраны перечитывают данные, когда он растёт. */
@@ -71,6 +72,7 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 2) {
         )
         db.execSQL("CREATE INDEX track_ts ON track(ts)")
         createV2(db)
+        createV3(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -78,6 +80,7 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 2) {
             db.execSQL("DELETE FROM track WHERE rowid NOT IN (SELECT min(rowid) FROM track GROUP BY sender, ts)")
             createV2(db)
         }
+        if (oldVersion < 3) createV3(db)
     }
 
     private fun createV2(db: SQLiteDatabase) {
@@ -94,6 +97,10 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 2) {
         db.execSQL("CREATE UNIQUE INDEX track_sender_ts ON track(sender, ts)")
     }
 
+    private fun createV3(db: SQLiteDatabase) {
+        for (t in listOf("outbox", "sent", "track")) db.execSQL("ALTER TABLE $t ADD COLUMN battery INTEGER")
+    }
+
     private fun bump() = _changes.update { it + 1 }
 
     fun enqueue(roomId: String, beaconId: String, fix: Fix) {
@@ -107,19 +114,39 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 2) {
                 put("lon", fix.point.lon)
                 put("acc", fix.point.accuracyM)
                 put("ts", fix.ts)
+                put("battery", fix.battery)
             },
         )
-        // Без сети несколько суток очередь не должна съесть память: старые точки
-        // уступают место новым.
-        writableDatabase.execSQL(
-            "DELETE FROM outbox WHERE id NOT IN (SELECT id FROM outbox ORDER BY id DESC LIMIT $OUTBOX_LIMIT)",
-        )
+        if (outboxCount() > OUTBOX_LIMIT) thinOutbox()
         bump()
+    }
+
+    /**
+     * Без сети несколько суток очередь не должна съесть память, но и терять старый
+     * путь целиком незачем. В старшей половине очереди остаётся по точке на минуту,
+     * когда и этого много, на 10 минут и на час; свежая половина не трогается.
+     * Сначала теряется подробность старого пути, удаление самых старых точек только
+     * после прореживания до точки в час.
+     */
+    private fun thinOutbox() {
+        val db = writableDatabase
+        for (bucket in THIN_BUCKETS_MS) {
+            val count = outboxCount()
+            if (count <= OUTBOX_LIMIT) return
+            val mid = db.rawQuery("SELECT id FROM outbox ORDER BY id LIMIT 1 OFFSET ?", arrayOf((count / 2).toString()))
+                .use { c -> if (c.moveToFirst()) c.getLong(0) else return }
+            db.execSQL(
+                "DELETE FROM outbox WHERE id < ? AND id NOT IN " +
+                    "(SELECT min(id) FROM outbox WHERE id < ? GROUP BY room_id, beacon_id, ts / $bucket)",
+                arrayOf(mid, mid),
+            )
+        }
+        db.execSQL("DELETE FROM outbox WHERE id NOT IN (SELECT id FROM outbox ORDER BY id DESC LIMIT $OUTBOX_LIMIT)")
     }
 
     fun peekOutbox(limit: Int): List<OutboxRow> =
         readableDatabase.rawQuery(
-            "SELECT id, room_id, beacon_id, lat, lon, acc, ts, attempts FROM outbox ORDER BY id LIMIT ?",
+            "SELECT id, room_id, beacon_id, lat, lon, acc, ts, battery, attempts FROM outbox ORDER BY id LIMIT ?",
             arrayOf(limit.toString()),
         ).use { c ->
             buildList {
@@ -129,11 +156,8 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 2) {
                             id = c.getLong(0),
                             roomId = c.getString(1),
                             beaconId = c.getString(2),
-                            fix = Fix(
-                                GeoPoint(c.getDouble(3), c.getDouble(4), if (c.isNull(5)) null else c.getDouble(5)),
-                                c.getLong(6),
-                            ),
-                            attempts = c.getInt(7),
+                            fix = c.fix(3),
+                            attempts = c.getInt(8),
                         ),
                     )
                 }
@@ -181,6 +205,7 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 2) {
                         put("lon", f.point.lon)
                         put("acc", f.point.accuracyM)
                         put("ts", f.ts)
+                        put("battery", f.battery)
                     },
                 )
             }
@@ -194,13 +219,13 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 2) {
     /** Отправленные точки трансляции новее since, старые первыми, не больше limit самых новых. */
     fun sentSince(beaconId: String, since: Long, limit: Int): List<Fix> =
         readableDatabase.rawQuery(
-            "SELECT lat, lon, acc, ts FROM (SELECT lat, lon, acc, ts FROM sent " +
+            "SELECT lat, lon, acc, ts, battery FROM (SELECT lat, lon, acc, ts, battery FROM sent " +
                 "WHERE beacon_id = ? AND ts > ? ORDER BY ts DESC LIMIT ?) ORDER BY ts",
             arrayOf(beaconId, since.toString(), limit.toString()),
         ).use { c ->
             buildList {
                 while (c.moveToNext()) {
-                    add(Fix(GeoPoint(c.getDouble(0), c.getDouble(1), if (c.isNull(2)) null else c.getDouble(2)), c.getLong(3)))
+                    add(c.fix(0))
                 }
             }
         }
@@ -230,6 +255,7 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 2) {
                         put("lon", p.fix.point.lon)
                         put("acc", p.fix.point.accuracyM)
                         put("ts", p.fix.ts)
+                        put("battery", p.fix.battery)
                         put("server_ts", p.serverTs)
                         put("encrypted", if (p.encrypted) 1 else 0)
                         put("verified", if (p.verified) 1 else 0)
@@ -249,10 +275,31 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 2) {
 
     /** Последние точки по времени снятия, новые первыми. */
     fun latestTrack(limit: Int): List<TrackPoint> =
+        queryTrack("ORDER BY ts DESC LIMIT ?", arrayOf(limit.toString()))
+
+    /** Точки, снятые в [from, to), старые первыми. */
+    fun trackBetween(from: Long, to: Long): List<TrackPoint> =
+        queryTrack("WHERE ts >= ? AND ts < ? ORDER BY ts", arrayOf(from.toString(), to.toString()))
+
+    /** Даты ГГГГ-ММ-ДД по часовому поясу телефона, в которые есть точки, новые первыми. */
+    fun trackDays(): List<String> =
         readableDatabase.rawQuery(
-            "SELECT key, sender, device, beacon_id, lat, lon, acc, ts, server_ts, encrypted, verified, received_at " +
-                "FROM track ORDER BY ts DESC LIMIT ?",
-            arrayOf(limit.toString()),
+            "SELECT DISTINCT date(ts / 1000, 'unixepoch', 'localtime') AS d FROM track ORDER BY d DESC",
+            null,
+        ).use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
+
+    /** Удаляет точки, снятые раньше before; возвращает число удалённых. */
+    fun pruneTrack(before: Long): Int {
+        val n = writableDatabase.delete("track", "ts < ?", arrayOf(before.toString()))
+        if (n > 0) bump()
+        return n
+    }
+
+    private fun queryTrack(tail: String, args: Array<String>): List<TrackPoint> =
+        readableDatabase.rawQuery(
+            "SELECT key, sender, device, beacon_id, lat, lon, acc, ts, battery, server_ts, encrypted, verified, " +
+                "received_at FROM track $tail",
+            args,
         ).use { c ->
             buildList {
                 while (c.moveToNext()) {
@@ -262,14 +309,11 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 2) {
                             sender = c.getString(1),
                             senderDevice = c.getString(2),
                             beaconId = c.getString(3),
-                            fix = Fix(
-                                GeoPoint(c.getDouble(4), c.getDouble(5), if (c.isNull(6)) null else c.getDouble(6)),
-                                c.getLong(7),
-                            ),
-                            serverTs = c.getLong(8),
-                            encrypted = c.getInt(9) != 0,
-                            verified = c.getInt(10) != 0,
-                            receivedAt = c.getLong(11),
+                            fix = c.fix(4),
+                            serverTs = c.getLong(9),
+                            encrypted = c.getInt(10) != 0,
+                            verified = c.getInt(11) != 0,
+                            receivedAt = c.getLong(12),
                         ),
                     )
                 }
@@ -288,8 +332,17 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 2) {
         bump()
     }
 
+    // Колонки lat, lon, acc, ts, battery подряд, начиная с from.
+    private fun Cursor.fix(from: Int) = Fix(
+        GeoPoint(getDouble(from), getDouble(from + 1), if (isNull(from + 2)) null else getDouble(from + 2)),
+        getLong(from + 3),
+        if (isNull(from + 4)) null else getInt(from + 4),
+    )
+
     private companion object {
+        // При точке раз в 10 с около двух суток движения без сети.
         const val OUTBOX_LIMIT = 20_000
+        val THIN_BUCKETS_MS = longArrayOf(60_000, 600_000, 3_600_000)
         const val SENT_KEEP_MS = 24 * 3600_000L
     }
 }

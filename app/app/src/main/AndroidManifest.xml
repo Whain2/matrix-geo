@@ -61,6 +61,10 @@
         </service>
 
         <receiver
+            android:name=".observer.SilenceReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name=".share.BootReceiver"
             android:exported="false">
             <intent-filter>

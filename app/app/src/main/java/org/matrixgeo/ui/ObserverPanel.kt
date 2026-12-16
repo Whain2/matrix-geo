@@ -3,15 +3,22 @@ package org.matrixgeo.ui
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -19,6 +26,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -33,6 +41,9 @@ import kotlinx.coroutines.delay
 import org.matrixgeo.Fmt
 import org.matrixgeo.data.TrackPoint
 import org.matrixgeo.matrix.Beacon
+import org.matrixgeo.observer.ObserverController
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.cos
@@ -42,6 +53,12 @@ import kotlin.math.min
 @Composable
 fun ObserverPanel(vm: MainViewModel) {
     val track by vm.track.collectAsStateWithLifecycle()
+    val dayTrack by vm.dayTrack.collectAsStateWithLifecycle()
+    val days by vm.days.collectAsStateWithLifecycle()
+    val shownDay by vm.shownDay.collectAsStateWithLifecycle()
+    val follow by vm.follow.collectAsStateWithLifecycle()
+    val mapTiles by vm.mapTiles.collectAsStateWithLifecycle()
+    val historyDays by vm.historyDays.collectAsStateWithLifecycle()
     val beacon by vm.session.peerBeacon.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -51,10 +68,14 @@ fun ObserverPanel(vm: MainViewModel) {
             now = System.currentTimeMillis()
         }
     }
+    val saveGpx = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(GPX_MIME)) { uri ->
+        if (uri != null) vm.exportGpx(uri)
+    }
 
     Text("Собеседник", style = MaterialTheme.typography.titleMedium)
     Text(beaconText(beacon, now))
     val last = track.firstOrNull()
+    silenceText(beacon, last, now)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
     if (last == null) {
         Text("Точек пока нет")
     } else {
@@ -73,27 +94,95 @@ fun ObserverPanel(vm: MainViewModel) {
                     vm.notice("Нет приложения карт для geo:")
                 }
             },
-        ) { Text("На карте") }
+        ) { Text("В другом приложении") }
     }
-    if (last != null) {
-        val session = track.filter { it.beaconId == last.beaconId }.take(TRACK_ON_CANVAS)
-        TrackCanvas(
-            session,
+    if (shownDay == null) return
+
+    val index = days.indexOf(shownDay)
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Дни идут от новых к старым: "назад" - следующий в списке.
+        OutlinedButton(enabled = index in 0 until days.size - 1, onClick = { vm.showDay(days[index + 1]) }) { Text("<") }
+        Text("${dayLabel(shownDay!!)}, точек ${dayTrack.size}")
+        OutlinedButton(enabled = index > 0, onClick = { vm.showDay(days[index - 1]) }) { Text(">") }
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Choice("карта", mapTiles) { vm.setMapTiles(true) }
+        Choice("схема без сети", !mapTiles) { vm.setMapTiles(false) }
+    }
+    if (mapTiles) {
+        Row(Modifier.toggleable(value = follow, onValueChange = vm::setFollow), verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = follow, onCheckedChange = null)
+            Text("следить за последней точкой", Modifier.padding(start = 8.dp))
+        }
+        TrackMap(
+            dayTrack,
+            follow,
+            onUserMoved = { vm.setFollow(false) },
             Modifier
                 .fillMaxWidth()
-                .height(280.dp)
+                .height(360.dp),
+        )
+        Text(
+            "Подложка OpenFreeMap: сервер карт видит запрошенный район, координаты точек ему не передаются",
+            style = MaterialTheme.typography.bodySmall,
+        )
+    } else {
+        TrackCanvas(
+            dayTrack.takeLast(TRACK_ON_CANVAS),
+            Modifier
+                .fillMaxWidth()
+                .height(320.dp)
                 .background(MaterialTheme.colorScheme.surfaceVariant),
         )
-        Text("История, точек ${track.size}")
-        for (p in track.take(HISTORY_SHOWN)) {
-            val acc = p.fix.point.accuracyM?.let { " ±${it.toInt()} м" } ?: ""
-            Text(
-                "${Fmt.time(p.fix.ts)}  ${Fmt.coords(p.fix.point.lat, p.fix.point.lon)}$acc",
-                style = MaterialTheme.typography.bodySmall,
-            )
-        }
-        OutlinedButton(onClick = vm::clearTrack) { Text("Очистить историю") }
     }
+    OutlinedButton(onClick = { saveGpx.launch("matrixgeo-$shownDay.gpx") }) { Text("Выгрузить день в GPX") }
+
+    Text("Последние точки дня", style = MaterialTheme.typography.titleSmall)
+    for (p in dayTrack.asReversed().take(HISTORY_SHOWN)) {
+        val acc = p.fix.point.accuracyM?.let { " ±${it.toInt()} м" } ?: ""
+        val battery = p.fix.battery?.let { ", $it %" } ?: ""
+        Text(
+            "${Fmt.time(p.fix.ts)}  ${Fmt.coords(p.fix.point.lat, p.fix.point.lon)}$acc$battery",
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
+    Text("Хранить историю")
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        for (d in HISTORY_CHOICES) Choice(if (d == 0) "всегда" else "$d дн", historyDays == d) { vm.setHistoryDays(d) }
+    }
+    OutlinedButton(onClick = vm::clearTrack) { Text("Очистить историю") }
+}
+
+@Composable
+private fun Choice(label: String, selected: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .selectable(selected = selected, onClick = onClick)
+            .padding(end = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(selected = selected, onClick = null)
+        Text(label, Modifier.padding(start = 4.dp))
+    }
+}
+
+private fun dayLabel(day: String): String {
+    val d = LocalDate.parse(day)
+    val today = LocalDate.now()
+    val name = when (d) {
+        today -> " (сегодня)"
+        today.minusDays(1) -> " (вчера)"
+        else -> ""
+    }
+    return d.format(DateTimeFormatter.ofPattern("dd.MM.yyyy")) + name
+}
+
+/** Предупреждение на экране: та же граница, что у будильника молчания в ObserverController. */
+private fun silenceText(b: Beacon.Info?, last: TrackPoint?, now: Long): String? {
+    if (b == null || !b.isLiveAt(now)) return null
+    val since = maxOf(last?.fix?.ts ?: 0L, b.startTs)
+    if (now - since < ObserverController.SILENCE_MS) return null
+    return "Трансляция идёт, но точек нет ${(now - since) / 60_000} мин"
 }
 
 private fun beaconText(b: Beacon.Info?, now: Long): String = when {
@@ -105,18 +194,19 @@ private fun beaconText(b: Beacon.Info?, now: Long): String = when {
 
 private fun pointText(p: TrackPoint, now: Long): String {
     val acc = p.fix.point.accuracyM?.let { " ±${it.toInt()} м" } ?: ""
+    val battery = p.fix.battery?.let { ", заряд $it %" } ?: ""
     val enc = if (p.encrypted) "пришла зашифрованной" else "пришла БЕЗ шифрования"
     val trust = if (p.verified) "устройство проверено" else "устройство не проверено"
     return "${Fmt.coords(p.fix.point.lat, p.fix.point.lon)}$acc\n" +
-        "снята ${Fmt.time(p.fix.ts)} (${Fmt.ago(p.fix.ts, now)}), на сервере ${Fmt.time(p.serverTs)}\n" +
+        "снята ${Fmt.time(p.fix.ts)} (${Fmt.ago(p.fix.ts, now)})$battery, на сервере ${Fmt.time(p.serverTs)}\n" +
         "устройство ${p.senderDevice ?: "?"}, $enc, $trust"
 }
 
 /**
- * Трек последней трансляции без подложки карты: тайлы карты потребовали бы
- * обращений к стороннему серверу. Координаты переводятся в метры от последней
- * точки (равнопромежуточная проекция, на расстояниях в километры искажения
- * незаметны), круг вокруг последней точки показывает её погрешность.
+ * Схема трека без подложки карты: ничего не запрашивает в сети. Координаты
+ * переводятся в метры от последней точки (равнопромежуточная проекция, на
+ * расстояниях в километры искажения незаметны), круг вокруг последней точки
+ * показывает её погрешность.
  */
 @Composable
 private fun TrackCanvas(points: List<TrackPoint>, modifier: Modifier) {
@@ -164,5 +254,7 @@ private fun niceLength(m: Double): Double {
 
 private const val M_PER_DEG = 111_195.0
 private const val MIN_EXTENT_M = 50.0
-private const val TRACK_ON_CANVAS = 300
+private const val TRACK_ON_CANVAS = 2_000
 private const val HISTORY_SHOWN = 15
+private const val GPX_MIME = "application/gpx+xml"
+private val HISTORY_CHOICES = listOf(7, 30, 90, 0)

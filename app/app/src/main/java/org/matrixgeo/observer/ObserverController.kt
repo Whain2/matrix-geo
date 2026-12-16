@@ -1,5 +1,6 @@
 package org.matrixgeo.observer
 
+import android.app.AlarmManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -12,6 +13,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.matrixgeo.Fmt
 import org.matrixgeo.GeoApp
@@ -20,6 +22,7 @@ import org.matrixgeo.data.TrackPoint
 import org.matrixgeo.matrix.Beacon
 import org.matrixgeo.matrix.Fix
 import org.matrixgeo.matrix.GeoUri
+import org.matrixgeo.matrix.MatrixSession
 import org.matrixgeo.matrix.Role
 import org.matrixgeo.matrix.RoomEvent
 import org.matrixgeo.ui.MainActivity
@@ -35,6 +38,10 @@ import org.matrixgeo.ui.MainActivity
  * своих типов событий. Поэтому после обрыва связи наблюдатель сверяет id событий из
  * push с тем, что пришло синхронизацией, и недостающее просит у отправителя
  * командой send_track: тот повторяет трек одной пачкой.
+ *
+ * Пока трансляция идёт, будильник проверяет, что точки не замолчали дольше
+ * SILENCE_MS. Перед предупреждением наблюдатель сам синхронизируется: если не
+ * работают его push, молчание собеседника было бы мнимым.
  */
 class ObserverController(private val app: GeoApp) {
     private val prefs = app.getSharedPreferences("observer", Context.MODE_PRIVATE)
@@ -101,9 +108,94 @@ class ObserverController(private val app: GeoApp) {
             )
         }
         val added = app.db.addTrack(points)
-        if (added > 0 && !app.foreground.value) {
-            notifyPoint(points.maxBy { it.fix.ts }, added)
+        if (added == 0) return
+        val latest = points.maxBy { it.fix.ts }
+        if (!app.foreground.value) notifyPoint(latest, added)
+        onPointsArrived()
+        pruneHistoryIfDue()
+    }
+
+    private fun onPointsArrived() {
+        if (prefs.getLong(KEY_SILENCE_FOR, 0L) != 0L) {
+            prefs.edit().remove(KEY_SILENCE_FOR).apply()
+            app.getSystemService(NotificationManager::class.java).cancel(SILENCE_ID)
         }
+        armSilenceCheck()
+    }
+
+    /** Будильник на момент, когда молчание станет дольше SILENCE_MS; без трансляции снимается. */
+    fun armSilenceCheck() {
+        val p = app.matrix.profile ?: return
+        val am = app.getSystemService(AlarmManager::class.java)
+        val beacon = app.matrix.peerBeacon.value
+        val now = System.currentTimeMillis()
+        if (p.role != Role.OBSERVER || beacon == null || !beacon.isLiveAt(now)) {
+            am.cancel(silenceIntent())
+            return
+        }
+        val last = maxOf(app.db.latestTrackTs(p.peerUserId) ?: 0L, beacon.startTs)
+        val at = maxOf(last + SILENCE_MS, now + SILENCE_RECHECK_MIN_MS)
+        if (at >= beacon.expiresAt) {
+            am.cancel(silenceIntent())
+            return
+        }
+        // Неточный будильник: в Doze он может опоздать на несколько минут, для
+        // предупреждения о пропаже связи этого хватает, а точный требует разрешения.
+        am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, silenceIntent())
+    }
+
+    /** Срабатывание будильника молчания: синхронизация, проверка, предупреждение. */
+    suspend fun checkSilence() {
+        if (app.matrix.awaitStarted() !is MatrixSession.State.Ready) return
+        val p = app.matrix.profile ?: return
+        if (p.role != Role.OBSERVER) return
+        val synced = withTimeoutOrNull(SILENCE_SYNC_TIMEOUT_MS) { app.matrix.syncOnce() } == true
+        val now = System.currentTimeMillis()
+        val beacon = app.matrix.peerBeacon.value
+        if (beacon == null || !beacon.isLiveAt(now)) {
+            armSilenceCheck()
+            return
+        }
+        val latest = app.db.latestTrackTs(p.peerUserId)
+        val since = maxOf(latest ?: 0L, beacon.startTs)
+        if (now - since >= SILENCE_MS) {
+            val last = latest?.let { "последняя в ${Fmt.time(it)}" } ?: "точек ещё не было"
+            val battery = app.db.latestTrack(1).firstOrNull()?.fix?.battery?.let { ", заряд был $it %" } ?: ""
+            val text = if (synced) {
+                "Нет точек ${(now - since) / 60_000} мин, $last$battery"
+            } else {
+                "Нет связи с сервером, точки не проверить; $last$battery"
+            }
+            Log.i(TAG, "молчание: $text")
+            val first = prefs.getLong(KEY_SILENCE_FOR, 0L) != since
+            prefs.edit().putLong(KEY_SILENCE_FOR, since).apply()
+            notify(SILENCE_ID, "${p.peerUserId}: трансляция молчит", text, alert = first)
+        }
+        armSilenceCheck()
+    }
+
+    private fun silenceIntent(): PendingIntent = PendingIntent.getBroadcast(
+        app,
+        SILENCE_ID,
+        Intent(app, SilenceReceiver::class.java),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
+    /** Срок хранения истории в днях, 0 - без срока. */
+    var historyDays: Int
+        get() = prefs.getInt(KEY_HISTORY_DAYS, DEFAULT_HISTORY_DAYS)
+        set(value) {
+            prefs.edit().putInt(KEY_HISTORY_DAYS, value).putLong(KEY_PRUNED_AT, 0L).apply()
+            pruneHistoryIfDue()
+        }
+
+    private fun pruneHistoryIfDue() {
+        val days = historyDays
+        val now = System.currentTimeMillis()
+        if (days <= 0 || now - prefs.getLong(KEY_PRUNED_AT, 0L) < PRUNE_INTERVAL_MS) return
+        prefs.edit().putLong(KEY_PRUNED_AT, now).apply()
+        val n = app.db.pruneTrack(now - days * 86_400_000L)
+        if (n > 0) Log.i(TAG, "удалено точек старше $days сут: $n")
     }
 
     /** Вызывается на каждый push: событие должно прийти синхронизацией. */
@@ -179,8 +271,10 @@ class ObserverController(private val app: GeoApp) {
     private fun onBeaconInfo(info: Beacon.Info) {
         val live = info.isLiveAt(System.currentTimeMillis())
         val key = "${info.eventId}|$live"
+        armSilenceCheck()
         if (prefs.getString("last_info", null) == key) return
         prefs.edit().putString("last_info", key).apply()
+        if (!live) app.getSystemService(NotificationManager::class.java).cancel(SILENCE_ID)
         if (app.foreground.value) return
         val text = if (live) {
             "${info.sender} начал трансляцию до ${Fmt.time(info.expiresAt)}"
@@ -194,10 +288,11 @@ class ObserverController(private val app: GeoApp) {
         val acc = p.fix.point.accuracyM?.let { ", ±${it.toInt()} м" } ?: ""
         val enc = if (p.encrypted) "зашифрована" else "БЕЗ шифрования"
         val more = if (added > 1) ", пришло точек: $added" else ""
+        val battery = p.fix.battery?.let { ", заряд $it %" } ?: ""
         notify(
             POINT_ID,
             "Точка ${p.sender}",
-            "Снята в ${Fmt.time(p.fix.ts)}$acc, $enc$more",
+            "Снята в ${Fmt.time(p.fix.ts)}$acc$battery, $enc$more",
             alert = false,
         )
     }
@@ -214,12 +309,17 @@ class ObserverController(private val app: GeoApp) {
             Intent(app, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE,
         )
-        val n = NotificationCompat.Builder(app, if (alert) CHANNEL_INFO else CHANNEL_POINTS)
+        val channel = when (id) {
+            SILENCE_ID -> CHANNEL_SILENCE
+            INFO_ID -> CHANNEL_INFO
+            else -> CHANNEL_POINTS
+        }
+        val n = NotificationCompat.Builder(app, channel)
             .setSmallIcon(R.drawable.ic_share)
             .setContentTitle(title)
             .setContentText(text)
             .setContentIntent(open)
-            .setOnlyAlertOnce(true)
+            .setOnlyAlertOnce(!alert)
             .setAutoCancel(true)
             .build()
         app.getSystemService(NotificationManager::class.java).notify(id, n)
@@ -233,17 +333,33 @@ class ObserverController(private val app: GeoApp) {
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_INFO, "Начало и конец трансляции", NotificationManager.IMPORTANCE_DEFAULT),
         )
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_SILENCE, "Трансляция молчит", NotificationManager.IMPORTANCE_HIGH),
+        )
     }
 
-    private companion object {
-        const val TAG = "Observer"
-        const val CHANNEL_POINTS = "observer_points"
-        const val CHANNEL_INFO = "observer_info"
-        const val POINT_ID = 10
-        const val INFO_ID = 11
-        const val SEEN_MAX = 2_000
-        const val GAP_CHECK_DELAY_MS = 20_000L
-        const val GAP_SLACK_MS = 5_000L
-        const val CATCH_UP_INTERVAL_MS = 30_000L
+    companion object {
+        private const val TAG = "Observer"
+        private const val CHANNEL_POINTS = "observer_points"
+        private const val CHANNEL_INFO = "observer_info"
+        private const val CHANNEL_SILENCE = "observer_silence"
+        private const val POINT_ID = 10
+        private const val INFO_ID = 11
+        private const val SILENCE_ID = 12
+
+        // На стоянке контрольная точка идёт раз в 5 минут, в Doze будильник
+        // отправителя растягивает интервал до 9. 15 минут без точек - уже не задержка.
+        const val SILENCE_MS = 15 * 60_000L
+        private const val SILENCE_RECHECK_MIN_MS = 60_000L
+        private const val SILENCE_SYNC_TIMEOUT_MS = 20_000L
+        private const val KEY_SILENCE_FOR = "silence_for"
+        private const val KEY_HISTORY_DAYS = "history_days"
+        private const val KEY_PRUNED_AT = "pruned_at"
+        const val DEFAULT_HISTORY_DAYS = 30
+        private const val PRUNE_INTERVAL_MS = 3600_000L
+        private const val SEEN_MAX = 2_000
+        private const val GAP_CHECK_DELAY_MS = 20_000L
+        private const val GAP_SLACK_MS = 5_000L
+        private const val CATCH_UP_INTERVAL_MS = 30_000L
     }
 }

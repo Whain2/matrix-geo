@@ -61,6 +61,7 @@ dependencies {
     implementation(libs.androidx.lifecycle.process)
     implementation(libs.microg.location)
     implementation(libs.unifiedpush.connector)
+    implementation(libs.maplibre.android)
 
     testImplementation(libs.junit)
     testImplementation(libs.org.json)
