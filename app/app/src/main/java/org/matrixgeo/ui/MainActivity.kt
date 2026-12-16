@@ -93,6 +93,7 @@ private fun LoginForm(vm: MainViewModel, error: String?) {
     val password = rememberTextFieldState()
     var role by rememberSaveable { mutableStateOf(Role.SENDER) }
     var peer by rememberSaveable { mutableStateOf(StandDefaults.peerFor(Role.SENDER)) }
+    val recoveryKey = rememberTextFieldState()
 
     Text("Вход в Matrix", style = MaterialTheme.typography.headlineSmall)
     if (error != null) Text(error, color = MaterialTheme.colorScheme.error)
@@ -115,8 +116,13 @@ private fun LoginForm(vm: MainViewModel, error: String?) {
         }
     }
     OutlinedTextField(peer, { peer = it }, Modifier.fillMaxWidth(), label = { Text("Собеседник (Matrix ID)") }, singleLine = true)
+    OutlinedSecureTextField(recoveryKey, Modifier.fillMaxWidth(), label = { Text("Ключ восстановления, если входили раньше") })
+    Text(
+        "Без ключа при повторном входе ключи подписи создаются заново, и собеседнику придётся снова сверять эмодзи.",
+        style = MaterialTheme.typography.bodySmall,
+    )
     Button(
-        onClick = { vm.login(homeserver, user, password.text.toString(), role, peer) },
+        onClick = { vm.login(homeserver, user, password.text.toString(), role, peer, recoveryKey.text.toString()) },
         enabled = user.isNotBlank() && password.text.isNotEmpty() && peer.startsWith("@"),
     ) { Text("Войти") }
 }
@@ -142,6 +148,8 @@ private fun Home(vm: MainViewModel, profile: Profile) {
 
     HorizontalDivider()
     VerificationPanel(vm)
+    HorizontalDivider()
+    RecoveryPanel(vm)
     HorizontalDivider()
     SetupPanel(vm, profile.role)
     HorizontalDivider()

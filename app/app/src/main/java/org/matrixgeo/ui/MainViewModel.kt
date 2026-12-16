@@ -106,10 +106,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun login(homeserver: String, user: String, password: String, role: Role, peer: String) {
+    fun login(homeserver: String, user: String, password: String, role: Role, peer: String, recoveryKey: String) {
         viewModelScope.launch {
-            session.login(homeserver.trim(), user.trim(), password, role, peer.trim())
+            session.login(homeserver.trim(), user.trim(), password, role, peer.trim(), recoveryKey)
         }
+    }
+
+    fun newRecoveryKey() = runAction("Ключ восстановления") {
+        session.newRecoveryKey()
+        "выдан, запишите его"
     }
 
     fun logout() {

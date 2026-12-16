@@ -31,6 +31,9 @@ import org.matrix.rustcomponents.sdk.ClientBuilder
 import org.matrix.rustcomponents.sdk.ClientException
 import org.matrix.rustcomponents.sdk.CreateRoomParameters
 import org.matrix.rustcomponents.sdk.CrossSigningResetAuthType
+import org.matrix.rustcomponents.sdk.EnableRecoveryProgress
+import org.matrix.rustcomponents.sdk.EnableRecoveryProgressListener
+import org.matrix.rustcomponents.sdk.Encryption
 import org.matrix.rustcomponents.sdk.HttpPusherData
 import org.matrix.rustcomponents.sdk.Membership
 import org.matrix.rustcomponents.sdk.MembershipState
@@ -50,6 +53,9 @@ import org.matrix.rustcomponents.sdk.SlidingSyncVersionBuilder
 import org.matrix.rustcomponents.sdk.SqliteStoreBuilder
 import org.matrix.rustcomponents.sdk.SyncSettingsV2
 import org.matrix.rustcomponents.sdk.PushCondition
+import org.matrix.rustcomponents.sdk.RecoveryException
+import org.matrix.rustcomponents.sdk.RecoveryState
+import org.matrix.rustcomponents.sdk.RecoveryStateListener
 import org.matrix.rustcomponents.sdk.RuleKind
 import org.matrix.rustcomponents.sdk.TaskHandle
 import org.matrix.rustcomponents.sdk.VerificationState
@@ -155,6 +161,20 @@ class MatrixSession(
 
     val verification = PeerVerification(scope)
 
+    private val _newRecoveryKey = MutableStateFlow<String?>(null)
+
+    /**
+     * Только что созданный ключ восстановления, который пользователь ещё не записал.
+     * Хранится только в памяти: на диске телефона он лежал бы рядом с тем, что
+     * защищает, и копия потеряла бы смысл.
+     */
+    val newRecoveryKey: StateFlow<String?> = _newRecoveryKey.asStateFlow()
+
+    private val _recovery = MutableStateFlow(RecoveryState.UNKNOWN)
+
+    /** Есть ли на сервере резервная копия ключей под ключом восстановления. */
+    val recovery: StateFlow<RecoveryState> = _recovery.asStateFlow()
+
     init {
         scope.launch {
             syncHolders.collect { holders -> updateSyncLoop(holders.isNotEmpty()) }
@@ -202,16 +222,19 @@ class MatrixSession(
         password: String,
         role: Role,
         peerUserId: String,
+        recoveryKey: String = "",
     ) = lock.withLock {
         _state.value = State.Busy
         val dirName = UUID.randomUUID().toString()
         val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
         var c: Client? = null
+        var loggedIn = false
         try {
             c = buildClient(homeserverUrl, dirName, key)
             c.login(username, password, "matrix_geo ${Build.MODEL}", null)
+            loggedIn = true
             val s = c.session()
-            ensureOwnIdentity(c, s.userId, password)
+            ensureOwnIdentity(c, s.userId, password, recoveryKey.trim())
             val p = Profile(
                 homeserverUrl = s.homeserverUrl,
                 userId = s.userId,
@@ -229,26 +252,56 @@ class MatrixSession(
             start(c, p)
         } catch (e: Exception) {
             Log.e(TAG, "вход не удался", e)
+            // Устройство уже создано на сервере: без выхода оно висело бы в списке
+            // сеансов, и отправитель шифровал бы точки и для него.
+            if (loggedIn) runCatching { c?.logout() }
             c?.close()
             File(sessionsDir, dirName).deleteRecursively()
-            _state.value = State.Failed("Вход не удался: ${e.message}")
+            val why = if (e is RecoveryException) "ключ восстановления не подошёл (${e.message})" else e.message
+            _state.value = State.Failed("Вход не удался: $why")
         }
     }
 
     /**
-     * Делает новое устройство пригодным для сверки собеседника. При первом входе SDK
-     * создаёт ключи перекрёстной подписи сам (autoEnableCrossSigning). При повторном
-     * входе ключи на сервере уже есть, а их закрытых частей у нового устройства нет:
-     * оно остаётся неподписанным, и SDK отказывается сверять других пользователей.
-     * Восстановления ключей из резервной копии в прототипе нет, поэтому ключи
-     * пересоздаются паролем, который у приложения есть только в момент входа.
-     * Собеседнику после этого нужно сверить учётную запись заново.
+     * Делает новое устройство пригодным для сверки собеседника и заводит резервную
+     * копию ключей.
+     *
+     * При первом входе SDK создаёт ключи перекрёстной подписи сам
+     * (autoEnableCrossSigning). При повторном входе ключи на сервере уже есть, а их
+     * закрытых частей у нового устройства нет: оно остаётся неподписанным, и SDK
+     * отказывается сверять других пользователей. Закрытые ключи достаются из
+     * хранилища секретов на сервере ключом восстановления, тогда подпись
+     * собеседника, поставленная сверкой эмодзи, остаётся в силе. Без ключа они
+     * пересоздаются паролем, который у приложения есть только в момент входа, и
+     * собеседнику нужно сверять учётную запись заново.
+     *
+     * Неверный ключ восстановления прерывает вход: молча пересоздавать ключи, когда
+     * пользователь хотел их восстановить, хуже, чем попросить ввести ключ снова.
      */
-    private suspend fun ensureOwnIdentity(c: Client, userId: String, password: String) {
+    private suspend fun ensureOwnIdentity(c: Client, userId: String, password: String, recoveryKey: String) {
         val enc = c.encryption()
+        enc.waitForE2eeInitializationTasks()
+        if (enc.verificationState() != VerificationState.VERIFIED) {
+            if (recoveryKey.isNotEmpty()) {
+                enc.recover(recoveryKey)
+                Log.i(TAG, "ключи подписи и резервная копия восстановлены ключом восстановления")
+            } else {
+                resetIdentity(enc, userId, password)
+            }
+        }
         try {
-            enc.waitForE2eeInitializationTasks()
-            if (enc.verificationState() == VerificationState.VERIFIED) return
+            ensureRecovery(enc)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "резервная копия ключей не включена", e)
+        }
+    }
+
+    private suspend fun resetIdentity(enc: Encryption, userId: String, password: String) {
+        try {
+            // Сброс удаляет и старую резервную копию с её ключом восстановления:
+            // она зашифрована под ключи, которых больше нет.
             val handle = enc.resetIdentity() ?: return
             when (val auth = handle.authType()) {
                 is CrossSigningResetAuthType.Uiaa -> handle.reset(
@@ -257,11 +310,76 @@ class MatrixSession(
                 else -> {
                     Log.w(TAG, "сброс ключей подписи требует входа через браузер, пропущен")
                     handle.cancel()
+                    return
                 }
             }
             Log.i(TAG, "ключи перекрёстной подписи пересозданы")
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "ключи перекрёстной подписи не пересозданы, сверка собеседника будет недоступна", e)
+        }
+    }
+
+    /**
+     * Включает хранилище секретов и резервную копию комнатных ключей, если их нет.
+     * Новый ключ восстановления показывается пользователю один раз (newRecoveryKey).
+     * INCOMPLETE значит, что хранилище есть, но в нём не все секреты (например, оно
+     * осталось от прежнего сброса): тогда ключ выпускается заново.
+     */
+    private suspend fun ensureRecovery(enc: Encryption) {
+        val state = knownRecoveryState(enc)
+        _recovery.value = state
+        val created = when (state) {
+            RecoveryState.DISABLED -> enc.enableRecovery(false, null, RecoveryProgressLog)
+            RecoveryState.INCOMPLETE -> enc.resetRecoveryKey()
+            RecoveryState.ENABLED, RecoveryState.UNKNOWN -> null
+        } ?: return
+        _newRecoveryKey.value = created
+        _recovery.value = enc.recoveryState()
+        Log.i(TAG, "резервная копия ключей включена, ключ восстановления выдан пользователю")
+    }
+
+    // Сразу после входа SDK ещё не прочитал данные учётной записи с сервера, и
+    // состояние UNKNOWN; оно уточняется в течение секунд.
+    private suspend fun knownRecoveryState(enc: Encryption): RecoveryState {
+        enc.recoveryState().let { if (it != RecoveryState.UNKNOWN) return it }
+        val seen = MutableStateFlow(RecoveryState.UNKNOWN)
+        val handle = enc.recoveryStateListener(
+            object : RecoveryStateListener {
+                override fun onUpdate(status: RecoveryState) {
+                    seen.value = status
+                }
+            },
+        )
+        return try {
+            withTimeoutOrNull(RECOVERY_STATE_WAIT_MS) { seen.first { it != RecoveryState.UNKNOWN } }
+                ?: enc.recoveryState()
+        } finally {
+            handle.cancel()
+        }
+    }
+
+    /** Новый ключ восстановления вместо прежнего, например если прежний не записан. */
+    suspend fun newRecoveryKey(): String {
+        val enc = client?.encryption() ?: error("нет сессии")
+        val key = when (knownRecoveryState(enc)) {
+            RecoveryState.ENABLED, RecoveryState.INCOMPLETE -> enc.resetRecoveryKey()
+            else -> enc.enableRecovery(false, null, RecoveryProgressLog)
+        }
+        _newRecoveryKey.value = key
+        _recovery.value = enc.recoveryState()
+        return key
+    }
+
+    /** Пользователь записал ключ: из памяти он убирается. */
+    fun recoveryKeySaved() {
+        _newRecoveryKey.value = null
+    }
+
+    private object RecoveryProgressLog : EnableRecoveryProgressListener {
+        override fun onUpdate(status: EnableRecoveryProgress) {
+            if (status is EnableRecoveryProgress.RoomKeyUploadError) Log.w(TAG, "ключи комнат не выгружены в резервную копию")
         }
     }
 
@@ -488,6 +606,7 @@ class MatrixSession(
             verification.attach(c, p.peerUserId)
             refreshRoom(c)
             refreshBeacons(c)
+            _recovery.value = knownRecoveryState(c.encryption())
         }
         updateSyncLoop(syncHolders.value.isNotEmpty())
     }
@@ -735,6 +854,8 @@ class MatrixSession(
         _peerBeacon.value = null
         _ownBeacon.value = null
         _sync.value = SyncStatus()
+        _newRecoveryKey.value = null
+        _recovery.value = RecoveryState.UNKNOWN
         _state.value = State.LoggedOut
     }
 
@@ -762,6 +883,7 @@ class MatrixSession(
         const val MAX_BACKOFF_MS = 60_000L
         const val PUSH_APP_ID = "org.matrixgeo"
         const val DESCRIPTION = "Matrix Geo"
+        const val RECOVERY_STATE_WAIT_MS = 10_000L
 
         // Свои повторы у очереди точек: повтор внутри SDK без предела держал бы
         // отправку, пока сети нет, и очередь не узнала бы о сбое.
