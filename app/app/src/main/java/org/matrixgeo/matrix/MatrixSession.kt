@@ -161,7 +161,20 @@ class MatrixSession(
 
     val profile: Profile? get() = (_state.value as? State.Ready)?.profile
 
-    val verification = PeerVerification(scope)
+    val verification = PeerVerification(
+        scope,
+        object : PeerVerification.Transport {
+            override suspend fun prepareRoom() {
+                ensureRoom()
+            }
+
+            override suspend fun sendPairMac(mac: String) {
+                val c = client ?: error("нет сессии")
+                val content = JSONObject().put("mac", mac).toString()
+                withEncryptedRoom(c, ensureRoom()) { r -> r.sendRaw(PairingMac.EVENT_TYPE, content, REQUEST) }
+            }
+        },
+    )
 
     private val _newRecoveryKey = MutableStateFlow<String?>(null)
 
@@ -278,7 +291,7 @@ class MatrixSession(
      * закрытых частей у нового устройства нет: оно остаётся неподписанным, и SDK
      * отказывается сверять других пользователей. Закрытые ключи достаются из
      * хранилища секретов на сервере ключом восстановления, тогда подпись
-     * собеседника, поставленная сверкой эмодзи, остаётся в силе. Без ключа они
+     * собеседника, поставленная сверкой, остаётся в силе. Без ключа они
      * пересоздаются паролем, который у приложения есть только в момент входа, и
      * собеседнику нужно сверять учётную запись заново.
      *
@@ -614,7 +627,7 @@ class MatrixSession(
         // обновит следующая синхронизация.
         scope.launch {
             try {
-                verification.attach(c, p.peerUserId)
+                verification.attach(c, p.userId, p.peerUserId)
                 refreshRoom(c)
                 refreshBeacons(c)
                 _recovery.value = knownRecoveryState(c.encryption())
@@ -801,6 +814,7 @@ class MatrixSession(
             MessageLikeEventType.RoomMessage,
             messageLikeEventTypeFromString(Beacon.TRACK_TYPE),
             messageLikeEventTypeFromString(Beacon.COMMAND_TYPE),
+            messageLikeEventTypeFromString(PairingMac.EVENT_TYPE),
         ) + VERIFICATION_TYPES
         subscriptions = room.use { r ->
             types.map { t -> r.subscribeToMessageLikeEvents(t, Listener()) }
@@ -816,12 +830,16 @@ class MatrixSession(
                 return
             }
             val info = event.encryptionInfo
+            val type = typeOf(event, content)
+            if (type == PairingMac.EVENT_TYPE && event.sender == profile?.peerUserId) {
+                verification.onPeerMac(content.optString("mac"), event.eventId)
+            }
             // Подписчик, отставший на весь буфер, теряет событие. Если id события
             // пришёл в push, наблюдатель заметит пропуск и дозапросит трек; в
             // остальных случаях пропуск виден только в журнале.
             val accepted = _events.tryEmit(
                 RoomEvent(
-                    type = typeOf(event, content),
+                    type = type,
                     eventId = event.eventId,
                     sender = event.sender,
                     senderDevice = info?.senderDeviceId,
@@ -844,6 +862,7 @@ class MatrixSession(
         else -> when {
             content.has("points") -> Beacon.TRACK_TYPE
             content.has("action") -> Beacon.COMMAND_TYPE
+            content.has("mac") -> PairingMac.EVENT_TYPE
             else -> "unknown"
         }
     }

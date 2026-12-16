@@ -2,10 +2,12 @@ package org.matrixgeo.matrix
 
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import org.matrixgeo.matrix.PairingMac.Side
 import org.matrix.rustcomponents.sdk.Client
 import org.matrix.rustcomponents.sdk.SessionVerificationController
 import org.matrix.rustcomponents.sdk.SessionVerificationControllerDelegate
@@ -22,14 +24,31 @@ import org.matrix.rustcomponents.sdk.SessionVerificationRequestDetails
  * передают запрос только уже созданному контроллеру. Для сверки другого
  * пользователя SDK требует полной перекрёстной подписи у своей учётной записи,
  * её включает autoEnableCrossSigning при входе.
+ *
+ * Сверка по QR. Сверки по QR-коду в привязках SDK для Kotlin нет, есть только SAS.
+ * Поэтому код связывания ([PairingCode]) несёт одноразовый секрет, а дальше идёт
+ * обычная сверка SAS, только эмодзи сравнивает приложение: каждая сторона
+ * подписывает свои эмодзи секретом и шлёт подпись собеседнику событием комнаты.
+ * Совпала подпись - эмодзи у обоих одинаковые, и сверка подтверждается так же,
+ * как кнопкой "Совпадают". Результат - обычная перекрёстная подпись Matrix, её
+ * видят и другие клиенты.
  */
-class PeerVerification(private val scope: CoroutineScope) {
+class PeerVerification(private val scope: CoroutineScope, private val transport: Transport) {
+    /** Что сверке по QR нужно от сессии: комната с собеседником и отправка подписи. */
+    interface Transport {
+        suspend fun prepareRoom()
+
+        suspend fun sendPairMac(mac: String)
+    }
+
     sealed interface Step {
         data object Idle : Step
         data object Requested : Step
         data class Incoming(val sender: String, val flowId: String, val deviceId: String) : Step
         data object Accepted : Step
         data class Emojis(val items: List<Pair<String, String>>) : Step
+        data class ShowingCode(val uri: String, val until: Long) : Step
+        data object Comparing : Step
         data object Waiting : Step
         data object Done : Step
         data class Failed(val reason: String) : Step
@@ -43,12 +62,33 @@ class PeerVerification(private val scope: CoroutineScope) {
     /** null, пока ключи собеседника неизвестны. */
     val peerVerified: StateFlow<Boolean?> = _peerVerified.asStateFlow()
 
+    private val _incomingCode = MutableStateFlow<PairingCode?>(null)
+
+    /**
+     * Код из открытой ссылки, ещё не пущенный в дело. До входа форма входа берёт из
+     * него сервер и собеседника, после входа экран спрашивает, начинать ли сверку.
+     */
+    val incomingCode: StateFlow<PairingCode?> = _incomingCode.asStateFlow()
+
     private var client: Client? = null
     private var controller: SessionVerificationController? = null
     private var peer: String? = null
+    private var ownUser: String? = null
 
-    suspend fun attach(c: Client, peerUserId: String) {
+    /** Сверка по QR: секрет, своя сторона, свои эмодзи и подпись собеседника. */
+    private class Pairing(val secret: ByteArray, val side: Side, val showerUser: String, val scannerUser: String, val until: Long) {
+        var sas: String? = null
+        var peerMac: String? = null
+        var macSent = false
+        var decided = false
+    }
+
+    private val pairingLock = Any()
+    private var pairing: Pairing? = null
+
+    suspend fun attach(c: Client, ownUserId: String, peerUserId: String) {
         client = c
+        ownUser = ownUserId
         peer = peerUserId
         try {
             val ctl = c.getSessionVerificationController()
@@ -64,6 +104,7 @@ class PeerVerification(private val scope: CoroutineScope) {
         controller?.setDelegate(null)
         controller = null
         client = null
+        synchronized(pairingLock) { pairing = null }
         _step.value = Step.Idle
         _peerVerified.value = null
     }
@@ -101,12 +142,114 @@ class PeerVerification(private val scope: CoroutineScope) {
     }
 
     fun cancel() = act("отмена") {
+        synchronized(pairingLock) { pairing = null }
         it.cancelVerification()
         _step.value = Step.Idle
     }
 
     fun reset() {
+        if (_step.value is Step.ShowingCode) synchronized(pairingLock) { pairing = null }
         _step.value = Step.Idle
+    }
+
+    /**
+     * Показать код связывания. Код действует [CODE_TTL_MS]: дольше держать секрет
+     * незачем, а снимок экрана со старым кодом после этого ничего не даёт.
+     */
+    fun showCode(homeserver: String, role: Role) {
+        val own = ownUser ?: return
+        val p = peer ?: return
+        val secret = PairingCode.newSecret()
+        val until = System.currentTimeMillis() + CODE_TTL_MS
+        synchronized(pairingLock) { pairing = Pairing(secret, Side.SHOWER, own, p, until) }
+        val step = Step.ShowingCode(PairingCode(homeserver, own, role, secret).toUri(), until)
+        _step.value = step
+        scope.launch {
+            delay(CODE_TTL_MS)
+            if (_step.value == step) reset()
+        }
+    }
+
+    /** Код из ссылки; вызывается и до входа. */
+    fun offerCode(code: PairingCode) {
+        _incomingCode.value = code
+    }
+
+    fun dropCode() {
+        _incomingCode.value = null
+    }
+
+    /**
+     * Начать сверку по коду, открытому на этом устройстве. Сначала нужна комната с
+     * собеседником: и запрос сверки, и подписи идут через неё.
+     */
+    fun startWithCode(code: PairingCode) = act("запрос по коду") {
+        val own = ownUser ?: error("нет сессии")
+        check(code.userId == peer) { "код от ${code.userId}, а собеседник $peer" }
+        _incomingCode.value = null
+        // SDK не начинает сверку с уже проверенным пользователем и отвечает
+        // ошибкой, которую человеку не понять.
+        refresh(fromServer = true)
+        if (_peerVerified.value == true) {
+            _step.value = Step.Failed("собеседник уже проверен, сверка по коду не нужна")
+            return@act
+        }
+        synchronized(pairingLock) {
+            pairing = Pairing(code.secret, Side.SCANNER, code.userId, own, System.currentTimeMillis() + CODE_TTL_MS)
+        }
+        _step.value = Step.Requested
+        transport.prepareRoom()
+        it.requestUserVerification(code.userId)
+    }
+
+    /** Подпись собеседника из события комнаты. Чужие события сессия сюда не передаёт. */
+    fun onPeerMac(mac: String, eventId: String) {
+        val pr = synchronized(pairingLock) {
+            activePairing()?.also { if (it.peerMac == null) it.peerMac = mac }
+        }
+        if (pr == null) {
+            Log.i(TAG, "подпись сверки $eventId пришла без кода связывания, пропущена")
+            return
+        }
+        Log.i(TAG, "подпись сверки $eventId принята")
+        decide(pr)
+    }
+
+    private fun activePairing(): Pairing? {
+        val pr = pairing ?: return null
+        if (System.currentTimeMillis() > pr.until) {
+            pairing = null
+            return null
+        }
+        return pr
+    }
+
+    /** Решение принимается один раз, когда есть и свои эмодзи, и подпись собеседника. */
+    private fun decide(pr: Pairing) {
+        val (sas, received) = synchronized(pairingLock) {
+            val sas = pr.sas ?: return
+            val received = pr.peerMac ?: return
+            if (pr.decided) return
+            pr.decided = true
+            sas to received
+        }
+        val other = if (pr.side == Side.SHOWER) Side.SCANNER else Side.SHOWER
+        val expected = PairingMac.compute(pr.secret, other, pr.showerUser, pr.scannerUser, sas)
+        if (PairingMac.matches(expected, received)) {
+            Log.i(TAG, "подпись собеседника совпала, сверка подтверждается")
+            approve()
+        } else {
+            Log.w(TAG, "подпись собеседника не совпала")
+            act("отказ по коду") {
+                synchronized(pairingLock) { pairing = null }
+                it.declineVerification()
+                _step.value = Step.Failed("эмодзи у собеседника другие: возможна подмена ключей, сверка отменена")
+            }
+        }
+    }
+
+    private fun sendOwnMac(pr: Pairing, sas: String) = act("отправка подписи") {
+        transport.sendPairMac(PairingMac.compute(pr.secret, pr.side, pr.showerUser, pr.scannerUser, sas))
     }
 
     private fun act(name: String, block: suspend (SessionVerificationController) -> Unit) {
@@ -132,7 +275,10 @@ class PeerVerification(private val scope: CoroutineScope) {
                 Log.i(TAG, "запрос сверки от ${details.senderProfile.userId} пропущен")
                 return
             }
-            _step.value = Step.Incoming(details.senderProfile.userId, details.flowId, details.deviceId)
+            val incoming = Step.Incoming(details.senderProfile.userId, details.flowId, details.deviceId)
+            // Пока показан код, запрос от собеседника принимается без кнопки: его
+            // подлинность всё равно решит подпись эмодзи секретом из кода.
+            if (synchronized(pairingLock) { activePairing() } != null) accept(incoming) else _step.value = incoming
         }
 
         override fun didAcceptVerificationRequest() {
@@ -143,27 +289,51 @@ class PeerVerification(private val scope: CoroutineScope) {
         override fun didStartSasVerification() = Unit
 
         override fun didReceiveVerificationData(data: SessionVerificationData) {
-            _step.value = when (data) {
-                is SessionVerificationData.Emojis -> Step.Emojis(data.emojis.map { it.symbol() to it.description() })
-                else -> Step.Failed("собеседник предложил сверку числами, приложение показывает только эмодзи")
+            if (data !is SessionVerificationData.Emojis) {
+                _step.value = Step.Failed("собеседник предложил сверку числами, приложение показывает только эмодзи")
+                return
             }
+            val sas = sasString(data)
+            // Своя подпись уходит один раз, даже если SDK сообщит эмодзи повторно.
+            val (pr, firstSend) = synchronized(pairingLock) {
+                val pr = activePairing() ?: return@synchronized null to false
+                pr.sas = sas
+                val first = !pr.macSent
+                pr.macSent = true
+                pr to first
+            }
+            if (pr == null) {
+                _step.value = Step.Emojis(data.emojis.map { it.symbol() to it.description() })
+                return
+            }
+            _step.value = Step.Comparing
+            if (firstSend) sendOwnMac(pr, sas)
+            decide(pr)
         }
 
         override fun didFail() {
+            synchronized(pairingLock) { pairing = null }
             _step.value = Step.Failed("сверка не удалась")
         }
 
         override fun didCancel() {
+            synchronized(pairingLock) { pairing = null }
             _step.value = Step.Failed("сверка отменена")
         }
 
         override fun didFinish() {
+            synchronized(pairingLock) { pairing = null }
             _step.value = Step.Done
             scope.launch { refresh() }
         }
     }
 
-    private companion object {
-        const val TAG = "PeerVerification"
+    companion object {
+        private const val TAG = "PeerVerification"
+        const val CODE_TTL_MS = 10 * 60_000L
+
+        // Описания эмодзи из таблицы SAS спецификации, у обоих устройств одинаковые.
+        private fun sasString(data: SessionVerificationData.Emojis) =
+            data.emojis.joinToString(" ") { it.description() }
     }
 }

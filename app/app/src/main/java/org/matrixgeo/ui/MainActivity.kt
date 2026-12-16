@@ -1,6 +1,8 @@
 package org.matrixgeo.ui
 
+import android.content.Intent
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
@@ -25,6 +27,7 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -35,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.matrixgeo.Fmt
 import org.matrixgeo.matrix.MatrixSession
+import org.matrixgeo.matrix.PairingCode
 import org.matrixgeo.matrix.Profile
 import org.matrixgeo.matrix.Role
 import org.matrixgeo.matrix.RoomStatus
@@ -56,6 +60,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // После поворота экрана и пересоздания активности интент тот же, код из него
+        // уже принят.
+        if (savedInstanceState == null) takePairingCode(intent)
         setContent {
             MaterialTheme {
                 Surface(Modifier.fillMaxSize()) {
@@ -63,6 +70,30 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        takePairingCode(intent)
+    }
+
+    /**
+     * Код приходит ссылкой matrixgeo://pair или текстом через "Поделиться". И то и
+     * другое может прислать любое приложение или страница, поэтому код только
+     * запоминается, а сверку или вход запускает человек кнопкой, видя, от кого код.
+     */
+    private fun takePairingCode(intent: Intent?) {
+        val data = when (intent?.action) {
+            Intent.ACTION_VIEW -> intent.dataString
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+            else -> null
+        } ?: return
+        val code = PairingCode.parse(data)
+        if (code == null) {
+            Log.w("MainActivity", "ссылка не похожа на код связывания")
+            return
+        }
+        vm.session.verification.offerCode(code)
     }
 }
 
@@ -94,9 +125,24 @@ private fun LoginForm(vm: MainViewModel, error: String?) {
     var role by rememberSaveable { mutableStateOf(Role.SENDER) }
     var peer by rememberSaveable { mutableStateOf(StandDefaults.peerFor(Role.SENDER)) }
     val recoveryKey = rememberTextFieldState()
+    val code by vm.session.verification.incomingCode.collectAsStateWithLifecycle()
+
+    // Код связывания задаёт сервер и собеседника, роль берётся обратная его роли.
+    LaunchedEffect(code) {
+        val c = code ?: return@LaunchedEffect
+        homeserver = c.homeserver
+        peer = c.userId
+        role = if (c.role == Role.OBSERVER) Role.SENDER else Role.OBSERVER
+    }
 
     Text("Вход в Matrix", style = MaterialTheme.typography.headlineSmall)
     if (error != null) Text(error, color = MaterialTheme.colorScheme.error)
+    val c = code
+    if (c != null) {
+        Text("Сервер и собеседник взяты из кода связывания ${c.userId}. После входа сверку по коду запускает кнопка в разделе сверки.")
+    } else {
+        ScanCodeButton(onCode = vm.session.verification::offerCode)
+    }
     OutlinedTextField(homeserver, { homeserver = it }, Modifier.fillMaxWidth(), label = { Text("Сервер") }, singleLine = true)
     OutlinedTextField(user, { user = it }, Modifier.fillMaxWidth(), label = { Text("Пользователь") }, singleLine = true)
     OutlinedSecureTextField(password, Modifier.fillMaxWidth(), label = { Text("Пароль") })
@@ -118,7 +164,7 @@ private fun LoginForm(vm: MainViewModel, error: String?) {
     OutlinedTextField(peer, { peer = it }, Modifier.fillMaxWidth(), label = { Text("Собеседник (Matrix ID)") }, singleLine = true)
     OutlinedSecureTextField(recoveryKey, Modifier.fillMaxWidth(), label = { Text("Ключ восстановления, если входили раньше") })
     Text(
-        "Без ключа при повторном входе ключи подписи создаются заново, и собеседнику придётся снова сверять эмодзи.",
+        "Без ключа при повторном входе ключи подписи создаются заново, и собеседника придётся сверить снова, по эмодзи или QR-коду.",
         style = MaterialTheme.typography.bodySmall,
     )
     Button(
@@ -147,7 +193,7 @@ private fun Home(vm: MainViewModel, profile: Profile) {
     status?.let { Text(it) }
 
     HorizontalDivider()
-    VerificationPanel(vm)
+    VerificationPanel(vm, profile)
     HorizontalDivider()
     RecoveryPanel(vm)
     HorizontalDivider()

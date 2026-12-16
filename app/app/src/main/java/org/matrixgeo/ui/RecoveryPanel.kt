@@ -36,7 +36,7 @@ fun RecoveryPanel(vm: MainViewModel) {
     if (k != null) {
         Text(
             "Ключ восстановления. Запишите его и храните отдельно от телефона. При повторном входе он вернёт ключи " +
-                "подписи, и собеседнику не придётся снова сверять эмодзи. Без него ключи создаются заново.",
+                "подписи, и сверять собеседника заново не придётся. Без него ключи создаются заново.",
         )
         SelectionContainer { Text(k, fontFamily = FontFamily.Monospace) }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

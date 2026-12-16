@@ -95,6 +95,10 @@ dependencies {
     implementation(files(microgBaseStripped))
     implementation(libs.unifiedpush.connector)
     implementation(libs.maplibre.android)
+    implementation(libs.zxing.core)
+    implementation(libs.camerax.camera2)
+    implementation(libs.camerax.lifecycle)
+    implementation(libs.camerax.view)
 
     testImplementation(libs.junit)
     testImplementation(libs.org.json)
