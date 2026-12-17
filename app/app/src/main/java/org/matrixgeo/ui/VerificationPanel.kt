@@ -91,7 +91,7 @@ fun VerificationPanel(vm: MainViewModel, profile: Profile) {
             OutlinedButton(onClick = v::reset) { Text("Готово") }
         }
         is Step.Failed -> {
-            Text(s.reason, color = MaterialTheme.colorScheme.error)
+            s.reason?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             OutlinedButton(onClick = v::reset, modifier = Modifier) { Text("Закрыть") }
         }
     }

@@ -37,7 +37,10 @@ data class Profile(
     val role: Role,
     val peerUserId: String,
     val roomId: String?,
-)
+) {
+    // Сгенерированная строка data class вывела бы токены и ключ хранилища в журнал.
+    override fun toString() = "Profile(userId=$userId, deviceId=$deviceId, role=$role, roomId=$roomId)"
+}
 
 /**
  * Профиль хранится одним файлом в noBackupFilesDir, зашифрованным ключом AES-GCM
@@ -59,11 +62,9 @@ class SessionStore(context: Context) {
         return try {
             fromJson(JSONObject(String(decrypt(file.readBytes()), Charsets.UTF_8)))
         } catch (e: Exception) {
-            if (e !is AEADBadTagException && e !is JSONException && e !is IllegalArgumentException &&
-                e !is IndexOutOfBoundsException
-            ) {
-                throw e
-            }
+            val unreadable = e is AEADBadTagException || e is JSONException ||
+                e is IllegalArgumentException || e is IndexOutOfBoundsException
+            if (!unreadable) throw e
             Log.w(TAG, "профиль не читается, удаляется", e)
             file.delete()
             null
@@ -74,7 +75,7 @@ class SessionStore(context: Context) {
         val tmp = File(file.path + ".tmp")
         tmp.writeBytes(encrypt(toJson(profile).toString().toByteArray(Charsets.UTF_8)))
         // Запись через временный файл: обрыв посередине не оставит битый профиль.
-        if (!tmp.renameTo(file)) throw IllegalStateException("не удалось записать $file")
+        check(tmp.renameTo(file)) { "не удалось записать $file" }
     }
 
     fun clear() {
@@ -83,7 +84,8 @@ class SessionStore(context: Context) {
 
     private fun key(): SecretKey {
         val ks = KeyStore.getInstance(KEYSTORE).apply { load(null) }
-        (ks.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
+        val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
+        if (existing != null) return existing
         val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE)
         gen.init(
             KeyGenParameterSpec.Builder(

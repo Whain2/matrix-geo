@@ -1,5 +1,6 @@
 package org.matrixgeo.matrix
 
+import org.matrixgeo.matrix.PairingMac.Side
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -58,22 +59,26 @@ data class PairingCode(
                 return null
             }
             if (u.scheme != SCHEME || u.host != HOST) return null
-            val q = u.rawQuery?.split('&')?.mapNotNull { part ->
-                val i = part.indexOf('=')
-                if (i <= 0) null else part.substring(0, i) to dec(part.substring(i + 1))
-            }?.toMap() ?: return null
+            val q = parseQuery(u.rawQuery ?: return null)
             if (q["v"] != VERSION) return null
             val hs = q["hs"]?.takeIf { it.startsWith("https://") || it.startsWith("http://") } ?: return null
             val user = q["u"]?.takeIf { USER_ID.matches(it) } ?: return null
             val role = Role.entries.firstOrNull { it.name.lowercase() == q["r"] } ?: return null
+            val encodedSecret = q["s"] ?: return null
             val secret = try {
-                Base64.getUrlDecoder().decode(q["s"] ?: return null)
+                Base64.getUrlDecoder().decode(encodedSecret)
             } catch (e: IllegalArgumentException) {
                 return null
             }
             if (secret.size != SECRET_BYTES) return null
             return PairingCode(hs, user, role, secret)
         }
+
+        // Части без "=" или с пустым именем пропускаются.
+        private fun parseQuery(raw: String): Map<String, String> = raw.split('&').mapNotNull { part ->
+            val i = part.indexOf('=')
+            if (i <= 0) null else part.substring(0, i) to dec(part.substring(i + 1))
+        }.toMap()
 
         private val USER_ID = Regex("^@[^:\\s]+:[^\\s]+$")
 
@@ -105,4 +110,54 @@ object PairingMac {
     /** Сравнение за постоянное время, чтобы по задержке нельзя было подбирать подпись. */
     fun matches(expected: String, received: String): Boolean =
         MessageDigest.isEqual(expected.toByteArray(Charsets.US_ASCII), received.toByteArray(Charsets.US_ASCII))
+}
+
+/**
+ * Одна сверка по коду связывания без SDK: когда отправить свою подпись эмодзи и
+ * чем закончилась сверка. Подписи сторон различаются полем side, поэтому
+ * собственная подпись, присланная обратно (отражение), не совпадёт с ожидаемой.
+ * Методы вызываются из обработчиков SDK и событий комнаты на разных потоках.
+ */
+class PairingSession(
+    private val secret: ByteArray,
+    val side: Side,
+    private val showerUser: String,
+    private val scannerUser: String,
+    private val until: Long,
+) {
+    enum class Verdict { MATCH, MISMATCH }
+
+    private var sas: String? = null
+    private var peerMac: String? = null
+    private var macSent = false
+    private var decided = false
+
+    fun isActiveAt(now: Long): Boolean = now <= until
+
+    /** Свои эмодзи. Своя подпись, если её ещё не отправляли, иначе null: SDK может сообщить эмодзи дважды. */
+    @Synchronized
+    fun onOwnSas(sas: String): String? {
+        this.sas = sas
+        if (macSent) return null
+        macSent = true
+        return PairingMac.compute(secret, side, showerUser, scannerUser, sas)
+    }
+
+    /** Подпись собеседника. В расчёт идёт первая, повторы не заменяют её. */
+    @Synchronized
+    fun onPeerMac(mac: String) {
+        if (peerMac == null) peerMac = mac
+    }
+
+    /** Итог, когда есть и свои эмодзи, и подпись собеседника. Выдаётся один раз, дальше null. */
+    @Synchronized
+    fun decide(): Verdict? {
+        val ownSas = sas ?: return null
+        val received = peerMac ?: return null
+        if (decided) return null
+        decided = true
+        val other = if (side == Side.SHOWER) Side.SCANNER else Side.SHOWER
+        val expected = PairingMac.compute(secret, other, showerUser, scannerUser, ownSas)
+        return if (PairingMac.matches(expected, received)) Verdict.MATCH else Verdict.MISMATCH
+    }
 }

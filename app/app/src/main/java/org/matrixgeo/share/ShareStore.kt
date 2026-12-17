@@ -29,8 +29,7 @@ class ShareStore(context: Context) {
             beaconId = beacon,
             startTs = prefs.getLong("start_ts", 0),
             timeoutMs = prefs.getLong("timeout_ms", 0),
-            strategy = runCatching { Strategy.valueOf(prefs.getString("strategy", null) ?: "") }
-                .getOrDefault(Strategy.ADAPTIVE),
+            strategy = Strategy.fromName(prefs.getString("strategy", null)),
         )
     }
 

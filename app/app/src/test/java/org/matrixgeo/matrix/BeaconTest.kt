@@ -59,6 +59,14 @@ class BeaconTest {
     }
 
     @Test
+    fun silenceCountsFromLastPointOrFromStart() {
+        val info = Beacon.parseInfo("\$e", "@a:b", Beacon.infoContent(true, 1_000, 60_000, "x").toString())!!
+        assertEquals(9_000L, info.silenceMs(latestTs = null, now = 10_000))
+        assertEquals(9_000L, info.silenceMs(latestTs = 500, now = 10_000))
+        assertEquals(4_000L, info.silenceMs(latestTs = 6_000, now = 10_000))
+    }
+
+    @Test
     fun sendTrackCommandKeepsSince() {
         val cmd = Beacon.parseCommand(
             Beacon.commandContent(Beacon.CMD_SEND_TRACK, "r2", since = 1_734_000_000_000).toString(),

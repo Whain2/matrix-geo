@@ -12,7 +12,7 @@ class MotionPolicyTest {
     private val lon0 = 37.62
 
     // Смещение на север в метрах.
-    private fun fix(northM: Double, ts: Long, acc: Double = 5.0) =
+    private fun fix(northM: Double, ts: Long, acc: Double? = 5.0) =
         Fix(GeoPoint(lat0 + northM / 111_195.0, lon0, acc), ts)
 
     @Test
@@ -37,6 +37,28 @@ class MotionPolicyTest {
         p.onFix(fix(0.0, 0, acc = 60.0))
         assertFalse(p.onFix(fix(40.0, 10_000, acc = 60.0)).send)
         assertTrue(p.onFix(fix(70.0, 20_000, acc = 60.0)).send)
+    }
+
+    @Test
+    fun fixWithoutAccuracyNeitherMovesAnchorNorIsSentBeforeSilence() {
+        val p = MotionPolicy()
+        p.onFix(fix(0.0, 0))
+        assertFalse(p.onFix(fix(500.0, 10_000, acc = null)).send)
+        assertTrue(p.onFix(fix(20.0, 20_000)).send)
+        assertTrue(p.onFix(fix(500.0, 80_000, acc = null)).send)
+    }
+
+    @Test
+    fun stationaryIsNotLeftByFixWithoutAccuracy() {
+        val p = MotionPolicy()
+        var ts = 0L
+        while (ts <= 120_000) {
+            p.onFix(fix(0.0, ts))
+            ts += 10_000
+        }
+        assertEquals(Mode.STATIONARY, p.mode)
+        assertFalse(p.onFix(fix(500.0, ts, acc = null)).modeChanged)
+        assertEquals(Mode.STATIONARY, p.mode)
     }
 
     @Test

@@ -1,6 +1,7 @@
 package org.matrixgeo.matrix
 
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 
 /**
@@ -81,14 +82,13 @@ object Beacon {
         val expiresAt: Long get() = startTs + timeoutMs
 
         fun isLiveAt(now: Long): Boolean = live && now < expiresAt
+
+        /** Сколько трансляция молчит к now: от последней точки, а если после начала точек не было, от начала. */
+        fun silenceMs(latestTs: Long?, now: Long): Long = now - maxOf(latestTs ?: 0L, startTs)
     }
 
     fun parseInfo(eventId: String?, sender: String, json: String): Info? {
-        val c = try {
-            JSONObject(json)
-        } catch (e: Exception) {
-            return null
-        }
+        val c = jsonOrNull(json) ?: return null
         if (!c.has("live")) return null
         return Info(
             eventId = eventId,
@@ -104,11 +104,7 @@ object Beacon {
     data class Parsed(val beaconInfoId: String?, val fixes: List<Fix>)
 
     fun parseBeacon(json: String): Parsed? {
-        val c = try {
-            JSONObject(json)
-        } catch (e: Exception) {
-            return null
-        }
+        val c = jsonOrNull(json) ?: return null
         val uri = c.optJSONObject("org.matrix.msc3488.location")?.optString("uri") ?: return null
         val point = GeoUri.parse(uri) ?: return null
         val ts = c.optLong("org.matrix.msc3488.ts", 0L).takeIf { it > 0 } ?: return null
@@ -116,11 +112,7 @@ object Beacon {
     }
 
     fun parseTrack(json: String): Parsed? {
-        val c = try {
-            JSONObject(json)
-        } catch (e: Exception) {
-            return null
-        }
+        val c = jsonOrNull(json) ?: return null
         val arr = c.optJSONArray("points") ?: return null
         val fixes = (0 until arr.length()).mapNotNull { i ->
             val o = arr.optJSONObject(i) ?: return@mapNotNull null
@@ -135,11 +127,7 @@ object Beacon {
     data class Command(val action: String, val requestId: String, val since: Long? = null)
 
     fun parseCommand(json: String): Command? {
-        val c = try {
-            JSONObject(json)
-        } catch (e: Exception) {
-            return null
-        }
+        val c = jsonOrNull(json) ?: return null
         val action = c.optString("action").takeIf { it.isNotEmpty() } ?: return null
         return Command(action, c.optString("request_id"), c.optLong("since", -1).takeIf { it >= 0 })
     }
@@ -153,3 +141,10 @@ object Beacon {
 
 /** Определение местоположения: точка, время снятия по часам телефона и заряд батареи в процентах. */
 data class Fix(val point: GeoPoint, val ts: Long, val battery: Int? = null)
+
+/** Разбор JSON из события комнаты: чужой или испорченный текст даёт null. */
+internal fun jsonOrNull(json: String): JSONObject? = try {
+    JSONObject(json)
+} catch (e: JSONException) {
+    null
+}

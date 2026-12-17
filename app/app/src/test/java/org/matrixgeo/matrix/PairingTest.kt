@@ -46,7 +46,7 @@ class PairingTest {
     }
 
     @Test
-    fun macDependsOnSideSoReflectionFails() {
+    fun macDiffersBetweenSides() {
         val shower = PairingMac.compute(secret, Side.SHOWER, code.userId, "@phone:matrix-geo.local", sas)
         val scanner = PairingMac.compute(secret, Side.SCANNER, code.userId, "@phone:matrix-geo.local", sas)
         assertNotEquals(shower, scanner)

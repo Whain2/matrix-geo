@@ -58,8 +58,6 @@ import org.matrixgeo.matrix.Fix
 import org.matrixgeo.matrix.GeoPoint
 import org.matrixgeo.matrix.MatrixSession
 import org.matrixgeo.ui.MainActivity
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 
 data class ShareStatus(
     val active: Boolean = false,
@@ -91,10 +89,19 @@ data class ShareStatus(
  * если с прошлой синхронизации прошло больше SYNC_REFRESH_MS. Свежая синхронизация
  * перед отправкой нужна, чтобы SDK знал о новых устройствах наблюдателя и выдал
  * ключ и им.
+ *
+ * Корутины службы выполняются по одной (limitedParallelism(1)), и состояние службы
+ * меняется только в них. Обратные вызовы системы (команды, датчик движения)
+ * передают работу туда через scope.launch, поэтому полям не нужны блокировки.
+ * Обращения к базе короткие и идут прямо в этих корутинах.
  */
 class ShareService : Service() {
     private lateinit var app: GeoApp
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default.limitedParallelism(1))
+
+    // Начало, продолжение и конец трансляции ждут сеть посреди работы, и корутины
+    // по одной не мешают другой команде вклиниться в эту паузу. Mutex
+    // упорядочивает их целиком.
     private val control = Mutex()
     private var runJob: Job? = null
     private val trigger = Channel<Unit>(Channel.CONFLATED)
@@ -121,22 +128,21 @@ class ShareService : Service() {
     // Номер последнего окна точного запроса. Отменённое окно доходит до finally
     // позже, чем следующее возьмёт wake lock, и отпускать его вправе только
     // последнее окно.
-    private val burstSeq = AtomicInteger()
+    private var burstSeq = 0
 
-    @Volatile
     private var lastQueuedAt = 0L
-
-    @Volatile
     private var activeRec: ShareRecord? = null
+
+    // С какого времени от microG нет точек; null, пока точки идут.
+    private var silentSince: Long? = null
 
     private val motionSensor by lazy {
         getSystemService(SensorManager::class.java).getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION)
     }
 
-    @Volatile
     private var motionArmed = false
     private var netCallback: ConnectivityManager.NetworkCallback? = null
-    private var lastNotified: ShareStatus? = null
+    private var lastNotified: NotificationKey? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -171,8 +177,7 @@ class ShareService : Service() {
         when (intent?.action) {
             ACTION_START -> {
                 val duration = intent.getLongExtra(EXTRA_DURATION, DEFAULT_DURATION_MS)
-                val strategy = runCatching { Strategy.valueOf(intent.getStringExtra(EXTRA_STRATEGY) ?: "") }
-                    .getOrDefault(Strategy.ADAPTIVE)
+                val strategy = Strategy.fromName(intent.getStringExtra(EXTRA_STRATEGY))
                 scope.launch { begin(duration, strategy) }
             }
 
@@ -180,7 +185,8 @@ class ShareService : Service() {
 
             ACTION_HEARTBEAT -> scope.launch { heartbeat() }
 
-            // null приходит при перезапуске после убийства процесса (START_STICKY).
+            // ACTION_RESUME, а также null при перезапуске после убийства процесса
+            // (START_STICKY).
             else -> scope.launch { resume() }
         }
         return START_STICKY
@@ -200,11 +206,21 @@ class ShareService : Service() {
     private suspend fun begin(durationMs: Long, strategy: Strategy) = control.withLock {
         if (runJob?.isActive == true) return@withLock
         _status.value = ShareStatus(starting = true, strategy = strategy)
+        val problem = when {
+            app.matrix.awaitStarted() !is MatrixSession.State.Ready -> "Нет входа в Matrix"
+            MicrogLocationSource.pinTarget(this) == null -> NO_MICROG
+            else -> null
+        }
+        if (problem != null) {
+            Log.w(TAG, "трансляция не началась: $problem")
+            _status.value = ShareStatus(lastError = problem)
+            shutdown()
+            return@withLock
+        }
         try {
-            if (app.matrix.awaitStarted() !is MatrixSession.State.Ready) error("нет входа в Matrix")
-            MicrogLocationSource.findTarget(this) ?: error(NO_MICROG)
             val (roomId, info) = app.matrix.startShare(durationMs)
-            val rec = ShareRecord(roomId, info.eventId!!, info.startTs, info.timeoutMs, strategy)
+            val beaconId = checkNotNull(info.eventId) { "сервер не вернул id beacon_info" }
+            val rec = ShareRecord(roomId, beaconId, info.startTs, info.timeoutMs, strategy)
             app.shareStore.save(rec)
             app.db.dropOutboxExcept(rec.roomId, rec.beaconId)
             run(rec)
@@ -212,7 +228,7 @@ class ShareService : Service() {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "трансляция не началась", e)
-            _status.value = ShareStatus(lastError = "Трансляция не началась: ${e.message}")
+            _status.value = ShareStatus(lastError = "Трансляция не началась")
             shutdown()
         }
     }
@@ -279,6 +295,7 @@ class ShareService : Service() {
 
     private fun run(rec: ShareRecord) {
         activeRec = rec
+        silentSince = null
         policy = MotionPolicy(rec.strategy)
         spec.value = policy.request()
         _status.value = ShareStatus(
@@ -299,10 +316,17 @@ class ShareService : Service() {
             }
             launch {
                 delay(rec.expiresAt - System.currentTimeMillis())
-                scope.launch { end(sendStop = true) }
+                requestEnd()
             }
             trigger.trySend(Unit)
         }
+    }
+
+    // end() отменяет runJob и ждёт его завершения, поэтому изнутри runJob он
+    // запускается отдельной корутиной: прямой вызов отменил бы сам себя на join
+    // и не дошёл бы до finish().
+    private fun requestEnd() {
+        scope.launch { end(sendStop = true) }
     }
 
     /**
@@ -314,36 +338,50 @@ class ShareService : Service() {
      * сразу, не дожидаясь сторожа.
      */
     private suspend fun locationLoop(rec: ShareRecord) {
-        var silentSince: Long? = null
         combine(spec.filterNotNull(), microgChanges) { s, _ -> s }.collectLatest { s ->
-            while (true) {
-                val src = MicrogLocationSource.findTarget(this)?.let { MicrogLocationSource(this, it) }
-                _status.update { it.copy(source = src?.name) }
-                try {
-                    src ?: error(NO_MICROG)
-                    collectWithWatchdog(src, s) { loc, first ->
-                        if (first) {
-                            val after = silentSince?.let { since -> ", молчал с ${Fmt.time(since)}" }.orEmpty()
-                            Log.i(TAG, "${src.name} прислал точку$after")
-                        }
-                        if (silentSince != null) {
-                            silentSince = null
-                            _status.update { st -> st.copy(lastError = null) }
-                        }
-                        onLocation(rec, loc)
-                    }
-                    return@collectLatest
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "microG отказал", e)
-                    val since = silentSince ?: System.currentTimeMillis().also { silentSince = it }
-                    val msg = if (src == null) NO_MICROG else "нет точек от microG с ${Fmt.time(since)}: ${e.message}"
-                    _status.update { it.copy(lastError = msg) }
-                    delay(SOURCE_RETRY_MS)
-                }
-            }
+            while (!collectFromMicrog(rec, s)) delay(SOURCE_RETRY_MS)
         }
+    }
+
+    /** false, если microG нет или он отказал: причина уже записана в статус. */
+    private suspend fun collectFromMicrog(rec: ShareRecord, s: LocationRequestSpec): Boolean {
+        val target = MicrogLocationSource.pinTarget(this)
+        if (target == null) {
+            Log.w(TAG, "$NO_MICROG: нужен системный microG, org.microg.gms или app.revanced.android.gms")
+            markSilent()
+            _status.update { it.copy(source = null, lastError = NO_MICROG) }
+            return false
+        }
+        val src = MicrogLocationSource(this, target)
+        _status.update { it.copy(source = src.name) }
+        try {
+            collectWithWatchdog(src, s) { loc, first ->
+                if (first) {
+                    val after = silentSince?.let { ", молчал с ${Fmt.time(it)}" }.orEmpty()
+                    Log.i(TAG, "${src.name} прислал точку$after")
+                }
+                if (silentSince != null) {
+                    silentSince = null
+                    _status.update { it.copy(lastError = null) }
+                }
+                onLocation(rec, loc)
+            }
+            return true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "microG отказал", e)
+            val since = markSilent()
+            _status.update { it.copy(lastError = "Нет точек от microG с ${Fmt.clock(since)}") }
+            return false
+        }
+    }
+
+    /** Начало молчания источника: первое после последней точки время отказа. */
+    private fun markSilent(): Long {
+        val since = silentSince ?: System.currentTimeMillis()
+        silentSince = since
+        return since
     }
 
     /**
@@ -357,13 +395,13 @@ class ShareService : Service() {
         spec: LocationRequestSpec,
         onFix: (Location, first: Boolean) -> Unit,
     ) = coroutineScope {
-        val lastFixAt = AtomicLong(SystemClock.elapsedRealtime())
+        var lastFixAt = SystemClock.elapsedRealtime()
         val watchdog = if (spec.passive) {
             null
         } else {
             launch {
                 while (true) {
-                    val left = SILENCE_TIMEOUT_MS - (SystemClock.elapsedRealtime() - lastFixAt.get())
+                    val left = SILENCE_TIMEOUT_MS - (SystemClock.elapsedRealtime() - lastFixAt)
                     if (left <= 0) error("нет ни одной точки за ${SILENCE_TIMEOUT_MS / 1000} с")
                     delay(left)
                 }
@@ -371,7 +409,7 @@ class ShareService : Service() {
         }
         var first = true
         src.updates(spec).collect {
-            lastFixAt.set(SystemClock.elapsedRealtime())
+            lastFixAt = SystemClock.elapsedRealtime()
             onFix(it, first)
             first = false
         }
@@ -386,10 +424,10 @@ class ShareService : Service() {
             batteryLevel(),
         )
         if (now >= rec.expiresAt) {
-            scope.launch { end(sendStop = true) }
+            requestEnd()
             return
         }
-        val decision = synchronized(this) { policy.onFix(fix) }
+        val decision = policy.onFix(fix)
         if (decision.modeChanged || (decision.send && burstJob?.isActive == true)) {
             burstJob?.cancel()
             spec.value = policy.request()
@@ -426,21 +464,21 @@ class ShareService : Service() {
      * растягивается, и GPS остаётся включённым дольше окна.
      */
     private fun burst(windowMs: Long, force: Boolean) {
-        if (force) synchronized(this) { policy.forceNext() }
-        val seq = burstSeq.incrementAndGet()
+        if (force) policy.forceNext()
+        val seq = ++burstSeq
         burstLock.acquire(windowMs + 5_000)
         spec.value = BURST
         burstJob?.cancel()
         burstJob = scope.launch {
             try {
                 delay(windowMs)
-                val left = synchronized(this@ShareService) { policy.endForced() }
+                val left = policy.endForced()
                 val rec = activeRec
                 if (left != null && rec != null) enqueue(rec, left)
                 spec.value = policy.request()
                 updateMotionTrigger()
             } finally {
-                if (burstSeq.get() == seq && burstLock.isHeld) burstLock.release()
+                if (burstSeq == seq && burstLock.isHeld) burstLock.release()
             }
         }
     }
@@ -454,7 +492,13 @@ class ShareService : Service() {
      * спящем процессоре не идёт.
      */
     private suspend fun heartbeat() {
-        val rec = app.shareStore.load() ?: return
+        // Будильник, поставленный до конца трансляции, приходит уже после него, а
+        // onStartCommand успел вывести службу на передний план.
+        val rec = app.shareStore.load()
+        if (rec == null) {
+            shutdown()
+            return
+        }
         if (runJob?.isActive != true) {
             // Процесс перезапущен будильником, а служба ещё не продолжила трансляцию.
             resume()
@@ -478,11 +522,15 @@ class ShareService : Service() {
 
     private val motionListener = object : TriggerEventListener() {
         override fun onTrigger(event: TriggerEvent?) {
-            motionArmed = false
-            if (runJob?.isActive != true || policy.mode != Mode.STATIONARY) return
-            Log.i(TAG, "датчик значительного движения, проверка точным запросом")
-            burst(MOTION_PROBE_MS, force = false)
+            scope.launch { onMotion() }
         }
+    }
+
+    private fun onMotion() {
+        motionArmed = false
+        if (runJob?.isActive != true || policy.mode != Mode.STATIONARY) return
+        Log.i(TAG, "датчик значительного движения, проверка точным запросом")
+        burst(MOTION_PROBE_MS, force = false)
     }
 
     /**
@@ -491,7 +539,6 @@ class ShareService : Service() {
      * следующий переход в стоянку. Если датчика нет, начало движения заметит
      * контрольная точка по будильнику, то есть с задержкой до 5 минут.
      */
-    @Synchronized
     private fun updateMotionTrigger() {
         val sensor = motionSensor ?: return
         val sm = getSystemService(SensorManager::class.java)
@@ -603,7 +650,7 @@ class ShareService : Service() {
                 } catch (e: Exception) {
                     Log.w(TAG, "отправка ${group.size} точек не удалась", e)
                     app.db.markAttempt(ids)
-                    _status.update { it.copy(lastError = "Отправка: ${e.message}", queued = app.db.outboxCount()) }
+                    _status.update { it.copy(lastError = "Точки не отправлены", queued = app.db.outboxCount()) }
                     return false
                 }
             }
@@ -643,14 +690,21 @@ class ShareService : Service() {
         false
     }
 
+    // Поля статуса, которые видны в уведомлении. lastFix меняется на каждой точке,
+    // а в тексте его нет: перерисовка на каждую точку была бы лишней.
+    private data class NotificationKey(
+        val active: Boolean,
+        val starting: Boolean,
+        val mode: Mode?,
+        val queued: Int,
+        val lastSentAt: Long?,
+        val lastError: String?,
+    )
+
     private fun updateNotification(s: ShareStatus) {
-        val prev = lastNotified
-        if (prev != null && prev.mode == s.mode && prev.queued == s.queued &&
-            prev.lastSentAt == s.lastSentAt && prev.lastError == s.lastError && prev.active == s.active
-        ) {
-            return
-        }
-        lastNotified = s
+        val key = NotificationKey(s.active, s.starting, s.mode, s.queued, s.lastSentAt, s.lastError)
+        if (key == lastNotified) return
+        lastNotified = key
         if (!s.active && !s.starting) return
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(this, s))
     }
@@ -673,16 +727,14 @@ class ShareService : Service() {
         private const val MIN_BACKOFF_MS = 2_000L
         private const val MAX_BACKOFF_MS = 5 * 60_000L
         private const val SOURCE_RETRY_MS = 30_000L
-        private const val NO_MICROG =
-            "microG не найден: нужен системный microG, org.microg.gms или app.revanced.android.gms"
+        private const val NO_MICROG = "microG не найден"
         private const val SILENCE_TIMEOUT_MS = 120_000L
         private const val BURST_TIMEOUT_MS = 60_000L
         private const val HEARTBEAT_MS = 5 * 60_000L
         private const val HEARTBEAT_BURST_MS = 30_000L
         private const val MOTION_PROBE_MS = 60_000L
 
-        // Десять пачек трека: больше за один запрос не повторяется.
-        private const val RESEND_MAX_POINTS = 3_000
+        private const val RESEND_MAX_POINTS = 10 * Beacon.TRACK_MAX_POINTS
         private const val FINAL_FLUSH_MS = 15_000L
         private const val WAKELOCK_MS = 60_000L
         private const val COMMAND_MAX_AGE_MS = 5 * 60_000L

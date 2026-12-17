@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.location.Location
 import android.util.Log
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
@@ -40,7 +41,7 @@ interface LocationSource {
  * системными компонентами. Сборка ReVanced объявляет разрешения под своим именем
  * пакета и ставится. Библиотека её не принимает, поэтому её проверка подписи
  * заменена своей (org.microg.gms.common.MultiConnectionKeeper). Какой пакет
- * обслуживает запросы, решает [findTarget].
+ * обслуживает запросы, решает [pinTarget].
  */
 class MicrogLocationSource(private val context: Context, private val target: String) : LocationSource {
     override val name = "microG ($target)"
@@ -89,8 +90,17 @@ class MicrogLocationSource(private val context: Context, private val target: Str
 
         val PACKAGES: Set<String> = CANDIDATES.map { it.pkg }.toSet()
 
+        /** Пакет, который обслужит запросы библиотеки microG, или null, если такого нет. */
+        fun detectTarget(context: Context): String? {
+            val pm = context.packageManager
+            return CANDIDATES.firstOrNull { c ->
+                pm.resolveService(Intent(LOCATION_ACTION).setPackage(c.pkg), 0) != null && trusted(pm, c)
+            }?.pkg
+        }
+
         /**
-         * Пакет, который обслужит запросы библиотеки microG, или null, если такого нет.
+         * То же, что [detectTarget], и запись найденного пакета в настройки библиотеки.
+         * Пишет на диск синхронно, вызывается не из главного потока.
          *
          * Библиотека выбирает пакет один раз и запоминает его в своих настройках.
          * Если первый запуск прошёл без microG, она запомнит само приложение и после
@@ -99,23 +109,22 @@ class MicrogLocationSource(private val context: Context, private val target: Str
          * к ней в процессе. Подпись выбранного пакета библиотека проверяет перед
          * каждым подключением сама.
          */
-        fun findTarget(context: Context): String? {
-            val pm = context.packageManager
-            val found = CANDIDATES.firstOrNull { c ->
-                pm.resolveService(Intent(LOCATION_ACTION).setPackage(c.pkg), 0) != null && trusted(pm, c)
-            }?.pkg
+        fun pinTarget(context: Context): String? {
+            val found = detectTarget(context)
             val prefs = context.getSharedPreferences("org.microg.gms_connection", Context.MODE_PRIVATE)
             val cached = prefs.getString("target", null)
             if (cached != found) {
                 Log.i(TAG, "пакет сервисов для библиотеки: был $cached, стал $found")
-                prefs.edit().apply { if (found == null) remove("target") else putString("target", found) }.commit()
+                prefs.edit(commit = true) {
+                    if (found == null) remove("target") else putString("target", found)
+                }
             }
             return found
         }
 
         private fun trusted(pm: PackageManager, c: Candidate): Boolean = try {
             val info = pm.getPackageInfo(c.pkg, PackageManager.GET_SIGNING_CERTIFICATES)
-            val system = (info.applicationInfo?.flags ?: 0) and ApplicationInfo.FLAG_SYSTEM != 0
+            val system = ((info.applicationInfo?.flags ?: 0) and ApplicationInfo.FLAG_SYSTEM) != 0
             val signers = info.signingInfo?.apkContentsSigners.orEmpty().map { sha1(it.toByteArray()) }
             (c.systemOk && system) || signers.any { it in c.signatures }
         } catch (e: PackageManager.NameNotFoundException) {

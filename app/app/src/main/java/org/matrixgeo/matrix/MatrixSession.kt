@@ -5,9 +5,9 @@ import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -153,7 +153,14 @@ class MatrixSession(
     private val _events = MutableSharedFlow<RoomEvent>(extraBufferCapacity = 1024)
     val events: SharedFlow<RoomEvent> = _events.asSharedFlow()
 
+    // client и syncJob читаются из корутин на разных потоках и из обработчиков SDK.
+    // Запуск и остановка цикла синхронизации и подписки меняются только в методах
+    // под монитором объекта (@Synchronized): иначе два одновременных запуска
+    // оставили бы второй цикл без ссылки, и остановить его было бы нечем.
+    @Volatile
     private var client: Client? = null
+
+    @Volatile
     private var syncJob: Job? = null
     private val syncHolders = MutableStateFlow<Set<String>>(emptySet())
     private var subscriptions: List<TaskHandle> = emptyList()
@@ -203,12 +210,14 @@ class MatrixSession(
         } ?: state.value
 
     /** Поднимает клиента из сохранённого профиля. false, если профиля нет или он не поднялся. */
-    suspend fun restore(): Boolean = lock.withLock {
+    suspend fun restore(): Boolean = withContext(Dispatchers.IO) { lock.withLock { restoreLocked() } }
+
+    private suspend fun restoreLocked(): Boolean {
         try {
             val p = store.load()
             if (p == null) {
                 _state.value = State.LoggedOut
-                return@withLock false
+                return false
             }
             val c = buildClient(p.homeserverUrl, p.storeDir, p.storeKey)
             c.restoreSession(
@@ -223,11 +232,13 @@ class MatrixSession(
                 ),
             )
             start(c, p)
-            true
+            return true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "сессия не восстановилась", e)
-            _state.value = State.Failed("Сессия не восстановилась: ${e.message}")
-            false
+            _state.value = State.Failed("Сессия не восстановилась, нужен новый вход")
+            return false
         }
     }
 
@@ -238,7 +249,18 @@ class MatrixSession(
         role: Role,
         peerUserId: String,
         recoveryKey: String = "",
-    ) = lock.withLock {
+    ) = withContext(Dispatchers.IO) {
+        lock.withLock { loginLocked(homeserverUrl, username, password, role, peerUserId, recoveryKey) }
+    }
+
+    private suspend fun loginLocked(
+        homeserverUrl: String,
+        username: String,
+        password: String,
+        role: Role,
+        peerUserId: String,
+        recoveryKey: String,
+    ) {
         _state.value = State.Busy
         val dirName = UUID.randomUUID().toString()
         val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
@@ -277,9 +299,16 @@ class MatrixSession(
                 _state.value = State.LoggedOut
                 throw e
             }
-            val why = if (e is RecoveryException) "ключ восстановления не подошёл (${e.message})" else e.message
-            _state.value = State.Failed("Вход не удался: $why")
+            _state.value = State.Failed(loginFailureText(e))
         }
+    }
+
+    // Текст для экрана входа. Подробности исключения остаются в журнале.
+    private fun loginFailureText(e: Exception): String = when {
+        e is RecoveryException -> "Ключ восстановления не подошёл"
+        e is ClientException.MatrixApi && e.code == "M_FORBIDDEN" -> "Неверное имя пользователя или пароль"
+        e is ClientException.MatrixApi -> "Сервер отклонил вход"
+        else -> "Вход не удался, проверьте адрес сервера и сеть"
     }
 
     /**
@@ -364,7 +393,8 @@ class MatrixSession(
     // Сразу после входа SDK ещё не прочитал данные учётной записи с сервера, и
     // состояние UNKNOWN; оно уточняется в течение секунд.
     private suspend fun knownRecoveryState(enc: Encryption): RecoveryState {
-        enc.recoveryState().let { if (it != RecoveryState.UNKNOWN) return it }
+        val current = enc.recoveryState()
+        if (current != RecoveryState.UNKNOWN) return current
         val seen = MutableStateFlow(RecoveryState.UNKNOWN)
         val handle = enc.recoveryStateListener(
             object : RecoveryStateListener {
@@ -411,19 +441,22 @@ class MatrixSession(
      * ключи всё равно стираются: устройство без них на сервере уже ничего не
      * расшифрует, а висящий токен отзывается в настройках учётной записи.
      */
-    suspend fun logout() = lock.withLock {
-        syncJob?.cancelAndJoin()
-        syncJob = null
-        val c = client
-        client = null
-        dropSubscriptions()
-        try {
-            c?.logout()
-        } catch (e: Exception) {
-            Log.w(TAG, "сервер не принял выход", e)
+    suspend fun logout() = withContext(Dispatchers.IO + NonCancellable) {
+        // Вне отмены: выход, прерванный закрытием экрана, оставил бы профиль на
+        // диске, и при следующем запуске сессия поднялась бы снова.
+        lock.withLock {
+            val c = client
+            client = null
+            stopSyncLoop()?.join()
+            dropSubscriptions()
+            try {
+                c?.logout()
+            } catch (e: Exception) {
+                Log.w(TAG, "сервер не принял выход", e)
+            }
+            c?.close()
+            forgetLocalSession()
         }
-        c?.close()
-        forgetLocalSession()
     }
 
     /** Включает постоянную синхронизацию от имени держателя (экран, служба). */
@@ -645,18 +678,26 @@ class MatrixSession(
         updateSyncLoop(syncHolders.value.isNotEmpty())
     }
 
+    @Synchronized
     private fun updateSyncLoop(wanted: Boolean) {
         val c = client
-        if (wanted && c != null) {
-            if (syncJob?.isActive != true) {
-                syncJob = scope.launch { syncLoop(c) }
-                _sync.update { it.copy(continuous = true) }
-            }
-        } else {
-            syncJob?.cancel()
-            syncJob = null
-            _sync.update { it.copy(continuous = false) }
+        if (!wanted || c == null) {
+            stopSyncLoop()
+            return
         }
+        if (syncJob?.isActive == true) return
+        syncJob = scope.launch { syncLoop(c) }
+        _sync.update { it.copy(continuous = true) }
+    }
+
+    /** Отменяет цикл синхронизации и возвращает его, чтобы можно было дождаться конца. */
+    @Synchronized
+    private fun stopSyncLoop(): Job? {
+        val job = syncJob
+        job?.cancel()
+        syncJob = null
+        _sync.update { it.copy(continuous = false) }
+        return job
     }
 
     private suspend fun syncLoop(c: Client) {
@@ -727,6 +768,8 @@ class MatrixSession(
                 try {
                     val m = r.member(peer).membership
                     m is MembershipState.Join || m is MembershipState.Invite
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     false
                 }
@@ -756,6 +799,8 @@ class MatrixSession(
             room.use { r ->
                 val inviter = try {
                     r.inviter()?.userId
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     null
                 }
@@ -766,6 +811,8 @@ class MatrixSession(
                 try {
                     r.join()
                     rememberRoom(id)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "вход в $id не удался", e)
                 }
@@ -794,6 +841,8 @@ class MatrixSession(
         val id = p.roomId ?: return
         val events = try {
             c.getRoom(id)?.use { it.stateEvents(StateEventType.BeaconInfo) } ?: return
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "beacon_info не прочитан", e)
             return
@@ -808,6 +857,7 @@ class MatrixSession(
      * Подписки на события комнаты ставятся до первой синхронизации: SDK отдаёт
      * подписчику только то, что пришло и расшифровалось после подписки.
      */
+    @Synchronized
     private fun ensureSubscriptions(c: Client) {
         val roomId = profile?.roomId
         if (roomId == subscribedRoom) return
@@ -829,11 +879,7 @@ class MatrixSession(
 
     private inner class Listener : RoomMessageLikeEventsListener {
         override fun onEvent(event: RoomMessageLikeEvent) {
-            val content = try {
-                JSONObject(event.contentJson)
-            } catch (e: Exception) {
-                return
-            }
+            val content = jsonOrNull(event.contentJson) ?: return
             val info = event.encryptionInfo
             val type = typeOf(event, content)
             if (type == PairingMac.EVENT_TYPE && event.sender == profile?.peerUserId) {
@@ -858,8 +904,9 @@ class MatrixSession(
         }
     }
 
-    // Тип события приходит вариантом перечисления, а не строкой; свои типы
-    // различаются по полям содержимого.
+    // Тип события приходит вариантом перечисления. Имя своего типа лежит в варианте
+    // Custom в закрытом поле (PrivateString), из Kotlin его не прочитать, поэтому
+    // свои типы различаются по полям содержимого.
     private fun typeOf(e: RoomMessageLikeEvent, content: JSONObject): String = when (e.eventType) {
         MessageLikeEventType.Beacon -> Beacon.BEACON_TYPE
 
@@ -875,6 +922,7 @@ class MatrixSession(
         }
     }
 
+    @Synchronized
     private fun dropSubscriptions() {
         subscriptions.forEach {
             it.cancel()
@@ -893,10 +941,12 @@ class MatrixSession(
         client?.let { ensureSubscriptions(it) }
     }
 
-    private fun forgetLocalSession() {
+    private suspend fun forgetLocalSession() {
         verification.detach()
-        store.load()?.let { File(sessionsDir, it.storeDir).deleteRecursively() }
-        store.clear()
+        withContext(Dispatchers.IO) {
+            store.load()?.let { File(sessionsDir, it.storeDir).deleteRecursively() }
+            store.clear()
+        }
         _room.value = null
         _peerBeacon.value = null
         _ownBeacon.value = null

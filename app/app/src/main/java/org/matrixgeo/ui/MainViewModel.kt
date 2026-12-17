@@ -90,7 +90,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setHistoryDays(days: Int) {
         _historyDays.value = days
-        viewModelScope.launch(Dispatchers.IO) { geo.observer.historyDays = days }
+        viewModelScope.launch(Dispatchers.IO) { geo.observer.setHistoryDays(days) }
     }
 
     /** Пишет точки показанного дня в выбранный пользователем файл. */

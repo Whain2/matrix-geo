@@ -27,6 +27,12 @@ enum class Strategy {
 
     /** Опрос раз в 5 с с высокой точностью и отправка каждой точки: база для сравнения в замерах. */
     CONTINUOUS,
+    ;
+
+    companion object {
+        /** Неизвестное или пустое имя (старая запись, опечатка в команде adb) даёт ADAPTIVE. */
+        fun fromName(name: String?): Strategy = entries.firstOrNull { it.name == name } ?: ADAPTIVE
+    }
 }
 
 /**
@@ -125,24 +131,28 @@ class MotionPolicy(
     }
 
     private fun onForcedFix(fix: Fix, modeChanged: Boolean): Decision {
-        val best = forcedBest
-        if (best == null) forcedFirstTs = fix.ts
-        if (best == null || accuracyOf(fix) < accuracyOf(best)) forcedBest = fix
+        val prev = forcedBest
+        if (prev == null) forcedFirstTs = fix.ts
+        val best = if (prev == null || accuracyOf(fix) < accuracyOf(prev)) fix else prev
+        forcedBest = best
         val settled = modeChanged ||
             accuracyOf(fix) <= cfg.forcedGoodAccuracyM ||
             fix.ts - forcedFirstTs >= cfg.forcedSettleMs
         if (!settled) return Decision(send = false, modeChanged = false)
-        val out = if (modeChanged) fix else forcedBest!!
+        val out = if (modeChanged) fix else best
         forced = false
         forcedBest = null
         lastSent = out
         return Decision(send = true, modeChanged = modeChanged, sendFix = out)
     }
 
+    // Точка без погрешности считается худшей: она не сдвигает опорную точку, не
+    // переключает режим и не выигрывает у точки с известной погрешностью, а
+    // уходит только по времени молчания.
     private fun accuracyOf(f: Fix) = f.point.accuracyM ?: Double.MAX_VALUE
 
     private fun updateMode(fix: Fix): Boolean {
-        val acc = fix.point.accuracyM ?: 0.0
+        val acc = accuracyOf(fix)
         val a = anchor
         if (a == null) {
             if (acc <= cfg.maxAccuracyM) anchor = fix
@@ -176,8 +186,8 @@ class MotionPolicy(
 
     private fun shouldSend(fix: Fix): Boolean {
         val last = lastSent ?: return true
-        val acc = fix.point.accuracyM ?: 0.0
-        val lastAcc = last.point.accuracyM ?: 0.0
+        val acc = accuracyOf(fix)
+        val lastAcc = accuracyOf(last)
         val silence = fix.ts - last.ts
         return when (mode) {
             Mode.MOVING -> {

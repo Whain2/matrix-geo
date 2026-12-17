@@ -17,8 +17,7 @@ class DebugShareReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             "org.matrixgeo.debug.START" -> {
-                val strategy = runCatching { Strategy.valueOf(intent.getStringExtra("strategy") ?: "") }
-                    .getOrDefault(Strategy.ADAPTIVE)
+                val strategy = Strategy.fromName(intent.getStringExtra("strategy"))
                 val minutes = intent.getLongExtra("minutes", 60)
                 Log.i("ShareService", "запуск из adb: $strategy на $minutes мин")
                 ShareService.start(context, minutes * 60_000, strategy)

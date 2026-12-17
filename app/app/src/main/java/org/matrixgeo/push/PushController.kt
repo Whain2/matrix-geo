@@ -188,6 +188,8 @@ class PushController(private val app: GeoApp) {
     private suspend fun deletePusherQuietly(endpoint: String) {
         try {
             app.matrix.deletePusher(endpoint)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "pusher не снят", e)
         }
@@ -205,6 +207,8 @@ class PushController(private val app: GeoApp) {
             if (p.role == Role.OBSERVER) {
                 try {
                     app.matrix.ensureBeaconInfoPushRule()
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "правило push для beacon_info не задано", e)
                 }

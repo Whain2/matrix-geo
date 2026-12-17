@@ -59,7 +59,7 @@ fun SetupPanel(vm: MainViewModel, role: Role) {
     val battery = remember(tick) {
         context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName)
     }
-    val microg = remember(tick) { MicrogLocationSource.findTarget(context) }
+    val microg = remember(tick) { MicrogLocationSource.detectTarget(context) }
 
     val bump: (Any) -> Unit = { tick++ }
     val askFine = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions(), bump)

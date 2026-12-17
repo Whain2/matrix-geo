@@ -9,12 +9,12 @@ import android.content.Intent
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
-import org.json.JSONObject
 import org.matrixgeo.Fmt
 import org.matrixgeo.GeoApp
 import org.matrixgeo.R
@@ -25,6 +25,7 @@ import org.matrixgeo.matrix.GeoUri
 import org.matrixgeo.matrix.MatrixSession
 import org.matrixgeo.matrix.Role
 import org.matrixgeo.matrix.RoomEvent
+import org.matrixgeo.matrix.jsonOrNull
 import org.matrixgeo.ui.MainActivity
 
 /**
@@ -46,15 +47,7 @@ import org.matrixgeo.ui.MainActivity
 class ObserverController(private val app: GeoApp) {
     private val prefs = app.getSharedPreferences("observer", Context.MODE_PRIVATE)
 
-    private val gapLock = Any()
-    private val seen = object : LinkedHashMap<String, Unit>() {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Unit>?) = size > SEEN_MAX
-    }
-
-    // id события из push -> (время самой новой точки до него, время push).
-    private val expected = HashMap<String, Pair<Long, Long>>()
-    private var pendingSince: Long? = null
-    private var pendingCount = 0
+    private val gaps = GapTracker()
     private var catchUpJob: Job? = null
 
     @Volatile
@@ -64,7 +57,7 @@ class ObserverController(private val app: GeoApp) {
         createChannel()
         app.scope.launch {
             app.matrix.events.collect { e ->
-                synchronized(gapLock) { seen[e.eventId] = Unit }
+                gaps.markSeen(e.eventId)
                 try {
                     handle(e)
                 } catch (ex: Exception) {
@@ -77,7 +70,8 @@ class ObserverController(private val app: GeoApp) {
                 if (info == null) return@collect
                 // beacon_info тоже приходит по push (своё правило), но в поток событий
                 // не попадает: без этой отметки он сошёл бы за пропущенную точку.
-                info.eventId?.let { id -> synchronized(gapLock) { seen[id] = Unit } }
+                val id = info.eventId
+                if (id != null) gaps.markSeen(id)
                 onBeaconInfo(info)
             }
         }
@@ -86,20 +80,20 @@ class ObserverController(private val app: GeoApp) {
     private fun handle(e: RoomEvent) {
         val p = app.matrix.profile ?: return
         if (e.sender != p.peerUserId) return
-        val parsed: Pair<String?, List<Fix>> = when (e.type) {
-            Beacon.BEACON_TYPE -> Beacon.parseBeacon(e.contentJson)?.let { it.beaconInfoId to it.fixes }
-            Beacon.TRACK_TYPE -> Beacon.parseTrack(e.contentJson)?.let { it.beaconInfoId to it.fixes }
-            "m.room.message" -> parseStaticLocation(e.contentJson)?.let { null to listOf(it) }
+        val parsed = when (e.type) {
+            Beacon.BEACON_TYPE -> Beacon.parseBeacon(e.contentJson)
+            Beacon.TRACK_TYPE -> Beacon.parseTrack(e.contentJson)
+            "m.room.message" -> parseStaticLocation(e.contentJson)?.let { Beacon.Parsed(null, listOf(it)) }
             else -> null
         } ?: return
-        val (beaconId, fixes) = parsed
+        val fixes = parsed.fixes
         val now = System.currentTimeMillis()
         val points = fixes.mapIndexed { i, f ->
             TrackPoint(
                 key = if (fixes.size == 1) e.eventId else "${e.eventId}#$i",
                 sender = e.sender,
                 senderDevice = e.senderDevice,
-                beaconId = beaconId,
+                beaconId = parsed.beaconInfoId,
                 fix = f,
                 serverTs = e.serverTs,
                 encrypted = e.encrypted,
@@ -117,7 +111,7 @@ class ObserverController(private val app: GeoApp) {
 
     private fun onPointsArrived() {
         if (prefs.getLong(KEY_SILENCE_FOR, 0L) != 0L) {
-            prefs.edit().remove(KEY_SILENCE_FOR).apply()
+            prefs.edit { remove(KEY_SILENCE_FOR) }
             app.getSystemService(NotificationManager::class.java).cancel(SILENCE_ID)
         }
         armSilenceCheck()
@@ -154,45 +148,40 @@ class ObserverController(private val app: GeoApp) {
             System.currentTimeMillis() + SILENCE_RECHECK_MIN_MS,
             silenceIntent(),
         )
-        when (app.matrix.awaitStarted(SILENCE_START_WAIT_MS)) {
-            is MatrixSession.State.Ready -> Unit
-
+        val state = app.matrix.awaitStarted(SILENCE_START_WAIT_MS)
+        if (state is MatrixSession.State.LoggedOut || state is MatrixSession.State.Failed) {
             // Без сессии проверять нечего, и повторять проверку незачем.
-            is MatrixSession.State.LoggedOut, is MatrixSession.State.Failed -> {
-                app.getSystemService(AlarmManager::class.java).cancel(silenceIntent())
-                return
-            }
-
-            else -> return
+            app.getSystemService(AlarmManager::class.java).cancel(silenceIntent())
+            return
         }
+        if (state !is MatrixSession.State.Ready) return
         val p = app.matrix.profile ?: return
-        if (p.role != Role.OBSERVER) {
-            armSilenceCheck()
-            return
-        }
-        val synced = withTimeoutOrNull(SILENCE_SYNC_TIMEOUT_MS) { app.matrix.syncOnce() } == true
-        val now = System.currentTimeMillis()
-        val beacon = app.matrix.peerBeacon.value
-        if (beacon == null || !beacon.isLiveAt(now)) {
-            armSilenceCheck()
-            return
-        }
-        val latest = app.db.latestTrackTs(p.peerUserId)
-        val since = maxOf(latest ?: 0L, beacon.startTs)
-        if (now - since >= SILENCE_MS) {
-            val last = latest?.let { "последняя в ${Fmt.time(it)}" } ?: "точек ещё не было"
-            val battery = app.db.latestTrack(1).firstOrNull()?.fix?.battery?.let { ", заряд был $it %" } ?: ""
-            val text = if (synced) {
-                "Нет точек ${(now - since) / 60_000} мин, $last$battery"
-            } else {
-                "Нет связи с сервером, точки не проверить; $last$battery"
-            }
-            Log.i(TAG, "молчание: $text")
-            val first = prefs.getLong(KEY_SILENCE_FOR, 0L) != since
-            prefs.edit().putLong(KEY_SILENCE_FOR, since).apply()
-            notify(SILENCE_ID, "${p.peerUserId}: трансляция молчит", text, alert = first)
+        if (p.role == Role.OBSERVER) {
+            val synced = withTimeoutOrNull(SILENCE_SYNC_TIMEOUT_MS) { app.matrix.syncOnce() } == true
+            val beacon = app.matrix.peerBeacon.value
+            val now = System.currentTimeMillis()
+            if (beacon != null && beacon.isLiveAt(now)) warnIfSilent(p.peerUserId, beacon, synced, now)
         }
         armSilenceCheck()
+    }
+
+    private fun warnIfSilent(peer: String, beacon: Beacon.Info, synced: Boolean, now: Long) {
+        val latest = app.db.latestTrackTs(peer)
+        val silence = beacon.silenceMs(latest, now)
+        if (silence < SILENCE_MS) return
+        val last = if (latest != null) "последняя в ${Fmt.time(latest)}" else "точек ещё не было"
+        val battery = app.db.latestTrack(1).firstOrNull()?.fix?.battery?.let { ", заряд был $it %" }.orEmpty()
+        val text = if (synced) {
+            "Нет точек ${silence / 60_000} мин, $last$battery"
+        } else {
+            "Нет связи с сервером, точки не проверить; $last$battery"
+        }
+        Log.i(TAG, "молчание: $text")
+        // Звук только при первом предупреждении о том же молчании, повторы тихие.
+        val since = now - silence
+        val first = prefs.getLong(KEY_SILENCE_FOR, 0L) != since
+        prefs.edit { putLong(KEY_SILENCE_FOR, since) }
+        notify(SILENCE_ID, "$peer: трансляция молчит", text, alert = first)
     }
 
     private fun silenceIntent(): PendingIntent = PendingIntent.getBroadcast(
@@ -203,70 +192,65 @@ class ObserverController(private val app: GeoApp) {
     )
 
     /** Срок хранения истории в днях, 0 - без срока. */
-    var historyDays: Int
-        get() = prefs.getInt(KEY_HISTORY_DAYS, DEFAULT_HISTORY_DAYS)
-        set(value) {
-            prefs.edit().putInt(KEY_HISTORY_DAYS, value).putLong(KEY_PRUNED_AT, 0L).apply()
-            pruneHistoryIfDue()
+    val historyDays: Int get() = prefs.getInt(KEY_HISTORY_DAYS, DEFAULT_HISTORY_DAYS)
+
+    /** Новый срок хранения; точки старше него удаляются сразу. Пишет в базу, не из главного потока. */
+    fun setHistoryDays(days: Int) {
+        prefs.edit {
+            putInt(KEY_HISTORY_DAYS, days)
+            putLong(KEY_PRUNED_AT, 0L)
         }
+        pruneHistoryIfDue()
+    }
 
     private fun pruneHistoryIfDue() {
         val days = historyDays
         val now = System.currentTimeMillis()
         if (days <= 0 || now - prefs.getLong(KEY_PRUNED_AT, 0L) < PRUNE_INTERVAL_MS) return
-        prefs.edit().putLong(KEY_PRUNED_AT, now).apply()
+        prefs.edit { putLong(KEY_PRUNED_AT, now) }
         val n = app.db.pruneTrack(now - days * 86_400_000L)
         if (n > 0) Log.i(TAG, "удалено точек старше $days сут: $n")
     }
 
-    /** Вызывается на каждый push: событие должно прийти синхронизацией. */
+    /**
+     * Вызывается на каждый push: событие должно прийти синхронизацией. Push от
+     * распределителя приходит и на главный поток, поэтому чтение базы идёт в
+     * корутине.
+     */
     fun onPushed(eventId: String) {
         val p = app.matrix.profile ?: return
         if (p.role != Role.OBSERVER) return
         val now = System.currentTimeMillis()
-        synchronized(gapLock) {
-            if (seen.containsKey(eventId)) return
-            expected[eventId] = (app.db.latestTrackTs(p.peerUserId) ?: 0L) to now
-        }
         app.scope.launch {
+            val latest = app.db.latestTrackTs(p.peerUserId) ?: 0L
+            if (!gaps.onPushed(eventId, latest, now)) return@launch
             delay(GAP_CHECK_DELAY_MS)
-            checkGaps()
+            // Запас нужен для пачки push после восстановления связи: они приходят за
+            // доли секунды, и первая проверка должна забрать их все.
+            if (gaps.collectMissing(System.currentTimeMillis() - GAP_CHECK_DELAY_MS + GAP_SLACK_MS)) {
+                startCatchUp()
+            }
         }
     }
 
-    private fun checkGaps() {
-        // Запас нужен для пачки push после восстановления связи: они приходят за
-        // доли секунды, и первая проверка должна забрать их все.
-        val dueBefore = System.currentTimeMillis() - GAP_CHECK_DELAY_MS + GAP_SLACK_MS
-        synchronized(gapLock) {
-            val due = expected.filterValues { it.second <= dueBefore }
-            due.keys.forEach { expected.remove(it) }
-            val missing = due.filterKeys { !seen.containsKey(it) }
-            if (missing.isEmpty()) return
-            val since = missing.values.minOf { it.first }
-            pendingSince = pendingSince?.let { minOf(it, since) } ?: since
-            pendingCount += missing.size
-            if (catchUpJob?.isActive == true) return
-            catchUpJob = app.scope.launch { requestTrack() }
-        }
+    @Synchronized
+    private fun startCatchUp() {
+        if (catchUpJob?.isActive == true) return
+        catchUpJob = app.scope.launch { requestTrack() }
     }
 
+    // Запросы трека не чаще раза в CATCH_UP_INTERVAL_MS: пропуски, найденные за это
+    // время, уходят одним запросом с самого раннего времени.
     private suspend fun requestTrack() {
         val wait = lastCatchUpAt + CATCH_UP_INTERVAL_MS - System.currentTimeMillis()
         if (wait > 0) delay(wait)
-        val (since, count) = synchronized(gapLock) {
-            (pendingSince to pendingCount).also {
-                pendingSince = null
-                pendingCount = 0
-            }
-        }
-        if (since == null) return
+        val request = gaps.takeRequest() ?: return
         // Трек повторяет служба трансляции, после её конца отвечать некому.
         if (app.matrix.peerBeacon.value?.isLiveAt(System.currentTimeMillis()) != true) return
         lastCatchUpAt = System.currentTimeMillis()
-        Log.i(TAG, "не пришло событий: $count, запрос трека новее ${Fmt.time(since)}")
+        Log.i(TAG, "не пришло событий: ${request.missing}, запрос трека новее ${Fmt.time(request.since)}")
         try {
-            app.matrix.sendCommand(Beacon.CMD_SEND_TRACK, since)
+            app.matrix.sendCommand(Beacon.CMD_SEND_TRACK, request.since)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -275,7 +259,7 @@ class ObserverController(private val app: GeoApp) {
     }
 
     private fun parseStaticLocation(json: String): Fix? {
-        val c = JSONObject(json)
+        val c = jsonOrNull(json) ?: return null
         if (c.optString("msgtype") != "m.location") return null
         val uri = c.optJSONObject("org.matrix.msc3488.location")?.optString("uri")?.takeIf { it.isNotEmpty() }
             ?: c.optString("geo_uri")
@@ -294,7 +278,7 @@ class ObserverController(private val app: GeoApp) {
         val key = "${info.eventId}|$live"
         armSilenceCheck()
         if (prefs.getString("last_info", null) == key) return
-        prefs.edit().putString("last_info", key).apply()
+        prefs.edit { putString("last_info", key) }
         if (!live) app.getSystemService(NotificationManager::class.java).cancel(SILENCE_ID)
         if (app.foreground.value) return
         val text = if (live) {
@@ -379,7 +363,6 @@ class ObserverController(private val app: GeoApp) {
         private const val KEY_PRUNED_AT = "pruned_at"
         const val DEFAULT_HISTORY_DAYS = 30
         private const val PRUNE_INTERVAL_MS = 3600_000L
-        private const val SEEN_MAX = 2_000
         private const val GAP_CHECK_DELAY_MS = 20_000L
         private const val GAP_SLACK_MS = 5_000L
         private const val CATCH_UP_INTERVAL_MS = 30_000L
