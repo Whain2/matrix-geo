@@ -6,8 +6,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.hardware.Sensor
 import android.hardware.SensorManager
@@ -31,14 +33,15 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -49,15 +52,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.matrixgeo.Fmt
 import org.matrixgeo.GeoApp
 import org.matrixgeo.R
-import org.matrixgeo.location.LocationSource
 import org.matrixgeo.location.MicrogLocationSource
-import org.matrixgeo.location.PlatformLocationSource
 import org.matrixgeo.matrix.Beacon
 import org.matrixgeo.matrix.Fix
 import org.matrixgeo.matrix.GeoPoint
 import org.matrixgeo.matrix.MatrixSession
 import org.matrixgeo.ui.MainActivity
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 data class ShareStatus(
     val active: Boolean = false,
@@ -97,6 +99,17 @@ class ShareService : Service() {
     private var runJob: Job? = null
     private val trigger = Channel<Unit>(Channel.CONFLATED)
     private val spec = MutableStateFlow<LocationRequestSpec?>(null)
+
+    // Счётчик изменений пакетов microG: каждое изменение перезапускает запрос точек.
+    private val microgChanges = MutableStateFlow(0)
+    private val packageReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val pkg = intent.data?.schemeSpecificPart ?: return
+            if (pkg !in MicrogLocationSource.PACKAGES) return
+            Log.i(TAG, "пакет $pkg: ${intent.action}")
+            microgChanges.update { it + 1 }
+        }
+    }
     private var policy = MotionPolicy()
     private var burstJob: Job? = null
     private lateinit var wakeLock: PowerManager.WakeLock
@@ -140,6 +153,14 @@ class ShareService : Service() {
         scope.launch {
             status.collect { s -> updateNotification(s) }
         }
+        val packages = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_CHANGED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addDataScheme("package")
+        }
+        ContextCompat.registerReceiver(this, packageReceiver, packages, ContextCompat.RECEIVER_NOT_EXPORTED)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -168,6 +189,7 @@ class ShareService : Service() {
         app.matrix.holdSync(SYNC_HOLDER, false)
         if (wakeLock.isHeld) wakeLock.release()
         if (burstLock.isHeld) burstLock.release()
+        unregisterReceiver(packageReceiver)
         scope.cancel()
         super.onDestroy()
     }
@@ -177,6 +199,7 @@ class ShareService : Service() {
         _status.value = ShareStatus(starting = true, strategy = strategy)
         try {
             if (app.matrix.awaitStarted() !is MatrixSession.State.Ready) error("нет входа в Matrix")
+            MicrogLocationSource.findTarget(this) ?: error(NO_MICROG)
             val (roomId, info) = app.matrix.startShare(durationMs)
             val rec = ShareRecord(roomId, info.eventId!!, info.startTs, info.timeoutMs, strategy)
             app.shareStore.save(rec)
@@ -279,50 +302,77 @@ class ShareService : Service() {
         }
     }
 
+    /**
+     * Источник только microG: его требует задание, а тихий переход на системный
+     * LocationManager скрыл бы, что microG нет или он не работает. При отказе
+     * пакет ищется заново (его могли удалить или поставить другой) и запрос
+     * повторяется; на экране видно, с какого времени точек нет. Выключение,
+     * удаление, установка и обновление пакетов microG перезапускают запрос
+     * сразу, не дожидаясь сторожа.
+     */
     private suspend fun locationLoop(rec: ShareRecord) {
-        val platform = PlatformLocationSource(this)
-        var source: LocationSource = MicrogLocationSource.findTarget(this)
-            ?.let { MicrogLocationSource(this, it) }
-            ?: platform
-        // Библиотека microG при сбое подключения к сервису может не сообщить об
-        // ошибке и просто молчать, поэтому до первой точки работает сторож.
-        var sourceAnswered = false
-        spec.filterNotNull().collectLatest { s ->
+        var silentSince: Long? = null
+        combine(spec.filterNotNull(), microgChanges) { s, _ -> s }.collectLatest { s ->
             while (true) {
-                val src = source
-                _status.update { it.copy(source = src.name) }
+                val src = MicrogLocationSource.findTarget(this)?.let { MicrogLocationSource(this, it) }
+                _status.update { it.copy(source = src?.name) }
                 try {
-                    coroutineScope {
-                        // На пассивном запросе точек может не быть часами, молчание там не отказ.
-                        val watchdog = if (src !== platform && !sourceAnswered && !s.passive) {
-                            launch {
-                                delay(FIRST_FIX_TIMEOUT_MS)
-                                throw IllegalStateException("нет ни одной точки за ${FIRST_FIX_TIMEOUT_MS / 1000} с")
-                            }
-                        } else {
-                            null
+                    src ?: error(NO_MICROG)
+                    collectWithWatchdog(src, s) { loc, first ->
+                        if (first) {
+                            val after = silentSince?.let { since -> ", молчал с ${Fmt.time(since)}" }.orEmpty()
+                            Log.i(TAG, "${src.name} прислал точку$after")
                         }
-                        src.updates(s).collect {
-                            sourceAnswered = true
-                            watchdog?.cancel()
-                            onLocation(rec, it)
+                        if (silentSince != null) {
+                            silentSince = null
+                            _status.update { st -> st.copy(lastError = null) }
                         }
+                        onLocation(rec, loc)
                     }
                     return@collectLatest
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    Log.w(TAG, "источник ${src.name} отказал", e)
-                    _status.update { it.copy(lastError = "${src.name}: ${e.message}") }
-                    if (src !== platform) {
-                        source = platform
-                        sourceAnswered = false
-                    } else {
-                        delay(SOURCE_RETRY_MS)
-                    }
+                    Log.w(TAG, "microG отказал", e)
+                    val since = silentSince ?: System.currentTimeMillis().also { silentSince = it }
+                    val msg = if (src == null) NO_MICROG else "нет точек от microG с ${Fmt.time(since)}: ${e.message}"
+                    _status.update { it.copy(lastError = msg) }
+                    delay(SOURCE_RETRY_MS)
                 }
             }
         }
+    }
+
+    /**
+     * Сбор точек со сторожем молчания. Библиотека microG при потере сервиса
+     * может не сообщить об ошибке и просто перестать присылать точки, поэтому
+     * на непассивном запросе молчание дольше [SILENCE_TIMEOUT_MS] считается
+     * отказом. На пассивном запросе точек может не быть часами, там сторожа нет.
+     */
+    private suspend fun collectWithWatchdog(
+        src: MicrogLocationSource,
+        spec: LocationRequestSpec,
+        onFix: (Location, first: Boolean) -> Unit,
+    ) = coroutineScope {
+        val lastFixAt = AtomicLong(SystemClock.elapsedRealtime())
+        val watchdog = if (spec.passive) {
+            null
+        } else {
+            launch {
+                while (true) {
+                    val left = SILENCE_TIMEOUT_MS - (SystemClock.elapsedRealtime() - lastFixAt.get())
+                    if (left <= 0) error("нет ни одной точки за ${SILENCE_TIMEOUT_MS / 1000} с")
+                    delay(left)
+                }
+            }
+        }
+        var first = true
+        src.updates(spec).collect {
+            lastFixAt.set(SystemClock.elapsedRealtime())
+            onFix(it, first)
+            first = false
+        }
+        watchdog?.cancel()
     }
 
     private fun onLocation(rec: ShareRecord, loc: Location) {
@@ -616,7 +666,8 @@ class ShareService : Service() {
         private const val MIN_BACKOFF_MS = 2_000L
         private const val MAX_BACKOFF_MS = 5 * 60_000L
         private const val SOURCE_RETRY_MS = 30_000L
-        private const val FIRST_FIX_TIMEOUT_MS = 120_000L
+        private const val NO_MICROG = "microG не найден: нужен системный microG, org.microg.gms или app.revanced.android.gms"
+        private const val SILENCE_TIMEOUT_MS = 120_000L
         private const val BURST_TIMEOUT_MS = 60_000L
         private const val HEARTBEAT_MS = 5 * 60_000L
         private const val HEARTBEAT_BURST_MS = 30_000L

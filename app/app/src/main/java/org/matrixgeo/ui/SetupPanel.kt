@@ -76,7 +76,7 @@ fun SetupPanel(vm: MainViewModel, role: Role) {
             askSingle.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
         }
         Text(
-            if (microg != null) "Источник: microG, пакет $microg" else "microG не найден, источник: системный LocationManager",
+            if (microg != null) "Источник: microG, пакет $microg" else "microG не найден, трансляция не начнётся",
             style = MaterialTheme.typography.bodySmall,
         )
     }
