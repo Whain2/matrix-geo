@@ -7,12 +7,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import org.matrixgeo.matrix.PairingMac.Side
 import org.matrix.rustcomponents.sdk.Client
 import org.matrix.rustcomponents.sdk.SessionVerificationController
 import org.matrix.rustcomponents.sdk.SessionVerificationControllerDelegate
 import org.matrix.rustcomponents.sdk.SessionVerificationData
 import org.matrix.rustcomponents.sdk.SessionVerificationRequestDetails
+import org.matrixgeo.matrix.PairingMac.Side
 
 /**
  * Сверка собеседника по эмодзи (SAS). После сверки его ключ подписи считается
@@ -76,7 +76,13 @@ class PeerVerification(private val scope: CoroutineScope, private val transport:
     private var ownUser: String? = null
 
     /** Сверка по QR: секрет, своя сторона, свои эмодзи и подпись собеседника. */
-    private class Pairing(val secret: ByteArray, val side: Side, val showerUser: String, val scannerUser: String, val until: Long) {
+    private class Pairing(
+        val secret: ByteArray,
+        val side: Side,
+        val showerUser: String,
+        val scannerUser: String,
+        val until: Long,
+    ) {
         var sas: String? = null
         var peerMac: String? = null
         var macSent = false

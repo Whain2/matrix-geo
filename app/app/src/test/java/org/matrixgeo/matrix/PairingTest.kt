@@ -55,8 +55,14 @@ class PairingTest {
     @Test
     fun macDependsOnEmojisUsersAndSecret() {
         val base = PairingMac.compute(secret, Side.SCANNER, code.userId, "@phone:matrix-geo.local", sas)
-        assertEquals(base, PairingMac.compute(secret.copyOf(), Side.SCANNER, code.userId, "@phone:matrix-geo.local", sas))
-        assertNotEquals(base, PairingMac.compute(secret, Side.SCANNER, code.userId, "@phone:matrix-geo.local", "$sas Pig"))
+        assertEquals(
+            base,
+            PairingMac.compute(secret.copyOf(), Side.SCANNER, code.userId, "@phone:matrix-geo.local", sas),
+        )
+        assertNotEquals(
+            base,
+            PairingMac.compute(secret, Side.SCANNER, code.userId, "@phone:matrix-geo.local", "$sas Pig"),
+        )
         assertNotEquals(base, PairingMac.compute(secret, Side.SCANNER, code.userId, "@evil:matrix-geo.local", sas))
         val other = secret.copyOf().also { it[0] = 99 }
         assertNotEquals(base, PairingMac.compute(other, Side.SCANNER, code.userId, "@phone:matrix-geo.local", sas))

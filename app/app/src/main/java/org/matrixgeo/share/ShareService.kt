@@ -175,8 +175,11 @@ class ShareService : Service() {
                     .getOrDefault(Strategy.ADAPTIVE)
                 scope.launch { begin(duration, strategy) }
             }
+
             ACTION_STOP -> scope.launch { end(sendStop = true) }
+
             ACTION_HEARTBEAT -> scope.launch { heartbeat() }
+
             // null приходит при перезапуске после убийства процесса (START_STICKY).
             else -> scope.launch { resume() }
         }
@@ -561,7 +564,11 @@ class ShareService : Service() {
                 backoff = 0
                 continue
             }
-            backoff = if (drain()) 0 else (if (backoff == 0L) MIN_BACKOFF_MS else backoff * 2).coerceAtMost(MAX_BACKOFF_MS)
+            backoff = when {
+                drain() -> 0
+                backoff == 0L -> MIN_BACKOFF_MS
+                else -> (backoff * 2).coerceAtMost(MAX_BACKOFF_MS)
+            }
         }
     }
 
@@ -666,7 +673,8 @@ class ShareService : Service() {
         private const val MIN_BACKOFF_MS = 2_000L
         private const val MAX_BACKOFF_MS = 5 * 60_000L
         private const val SOURCE_RETRY_MS = 30_000L
-        private const val NO_MICROG = "microG не найден: нужен системный microG, org.microg.gms или app.revanced.android.gms"
+        private const val NO_MICROG =
+            "microG не найден: нужен системный microG, org.microg.gms или app.revanced.android.gms"
         private const val SILENCE_TIMEOUT_MS = 120_000L
         private const val BURST_TIMEOUT_MS = 60_000L
         private const val HEARTBEAT_MS = 5 * 60_000L

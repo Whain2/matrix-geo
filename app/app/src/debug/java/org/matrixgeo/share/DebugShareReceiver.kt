@@ -23,6 +23,7 @@ class DebugShareReceiver : BroadcastReceiver() {
                 Log.i("ShareService", "запуск из adb: $strategy на $minutes мин")
                 ShareService.start(context, minutes * 60_000, strategy)
             }
+
             "org.matrixgeo.debug.STOP" -> {
                 Log.i("ShareService", "остановка из adb")
                 ShareService.stop(context)

@@ -73,7 +73,8 @@ class MicrogLocationSource(private val context: Context, private val target: Str
         // SHA-1 сертификатов те же, что в MultiConnectionKeeper: выбор здесь и
         // проверка там должны сходиться, иначе выбранный пакет библиотека отвергнет.
         private const val SIG_MICROG = "10321bd893f69af97f7573aafe9de1dc0901f3a1"
-        private val SIG_GOOGLE = setOf("38918a453d07199354f8b19af05ec6562ced5788", "bd32424203e0fb25f36b57e5aa356f9bdd1da998")
+        private val SIG_GOOGLE =
+            setOf("38918a453d07199354f8b19af05ec6562ced5788", "bd32424203e0fb25f36b57e5aa356f9bdd1da998")
         private const val SIG_REVANCED = "290c27c2d822646f027a403ed609f78673948e85"
 
         private class Candidate(val pkg: String, val systemOk: Boolean, val signatures: Set<String>)

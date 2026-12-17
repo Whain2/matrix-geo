@@ -84,8 +84,10 @@ class MotionPolicy(
     fun request(): LocationRequestSpec = when {
         strategy == Strategy.CONTINUOUS ->
             LocationRequestSpec(cfg.continuousIntervalMs, cfg.continuousIntervalMs, highAccuracy = true)
+
         mode == Mode.MOVING ->
             LocationRequestSpec(cfg.movingIntervalMs, cfg.movingMinIntervalMs, highAccuracy = true)
+
         else ->
             LocationRequestSpec(cfg.passiveIntervalMs, cfg.passiveIntervalMs, highAccuracy = false, passive = true)
     }
@@ -159,6 +161,7 @@ class MotionPolicy(
                     false
                 }
             }
+
             Mode.STATIONARY -> {
                 if (moved) {
                     mode = Mode.MOVING
@@ -187,6 +190,7 @@ class MotionPolicy(
                         distanceM(last.point, fix.point) >= max(cfg.moveSendDistanceM, acc)
                 }
             }
+
             Mode.STATIONARY -> silence >= cfg.stationaryHeartbeatMs
         }
     }

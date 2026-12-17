@@ -156,11 +156,13 @@ class ObserverController(private val app: GeoApp) {
         )
         when (app.matrix.awaitStarted(SILENCE_START_WAIT_MS)) {
             is MatrixSession.State.Ready -> Unit
+
             // Без сессии проверять нечего, и повторять проверку незачем.
             is MatrixSession.State.LoggedOut, is MatrixSession.State.Failed -> {
                 app.getSystemService(AlarmManager::class.java).cancel(silenceIntent())
                 return
             }
+
             else -> return
         }
         val p = app.matrix.profile ?: return

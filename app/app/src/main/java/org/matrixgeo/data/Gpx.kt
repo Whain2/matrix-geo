@@ -25,7 +25,9 @@ object Gpx {
             out.append("<time>").append(Instant.ofEpochMilli(f.ts).toString()).append("</time>")
             if (f.point.accuracyM != null || f.battery != null) {
                 out.append("<extensions>")
-                f.point.accuracyM?.let { out.append("<mg:acc>").append(String.format(Locale.ROOT, "%.1f", it)).append("</mg:acc>") }
+                f.point.accuracyM?.let {
+                    out.append("<mg:acc>").append(String.format(Locale.ROOT, "%.1f", it)).append("</mg:acc>")
+                }
                 f.battery?.let { out.append("<mg:battery>").append(it.toString()).append("</mg:battery>") }
                 out.append("</extensions>")
             }
@@ -38,5 +40,8 @@ object Gpx {
 
     private fun coord(v: Double) = String.format(Locale.ROOT, "%.7f", v)
 
-    private fun escape(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+    private fun escape(s: String) = s.replace(
+        "&",
+        "&amp;",
+    ).replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
 }

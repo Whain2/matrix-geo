@@ -22,7 +22,10 @@ class BeaconTest {
     @Test
     fun batteryTravelsInBeaconAndTrack() {
         val charged = fix.copy(battery = 57)
-        assertEquals(57, Beacon.parseBeacon(Beacon.beaconContent("\$info", charged).toString())!!.fixes.single().battery)
+        assertEquals(
+            57,
+            Beacon.parseBeacon(Beacon.beaconContent("\$info", charged).toString())!!.fixes.single().battery,
+        )
         val track = Beacon.parseTrack(Beacon.trackContent("\$info", listOf(charged, fix)).toString())!!
         assertEquals(listOf(57, null), track.fixes.map { it.battery })
     }
@@ -57,7 +60,9 @@ class BeaconTest {
 
     @Test
     fun sendTrackCommandKeepsSince() {
-        val cmd = Beacon.parseCommand(Beacon.commandContent(Beacon.CMD_SEND_TRACK, "r2", since = 1_734_000_000_000).toString())!!
+        val cmd = Beacon.parseCommand(
+            Beacon.commandContent(Beacon.CMD_SEND_TRACK, "r2", since = 1_734_000_000_000).toString(),
+        )!!
         assertEquals(Beacon.CMD_SEND_TRACK, cmd.action)
         assertEquals(1_734_000_000_000, cmd.since)
         assertNull(Beacon.parseCommand(Beacon.commandContent(Beacon.CMD_LOCATE_NOW, "r3").toString())!!.since)

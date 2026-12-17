@@ -39,26 +39,26 @@ import org.matrix.rustcomponents.sdk.Encryption
 import org.matrix.rustcomponents.sdk.HttpPusherData
 import org.matrix.rustcomponents.sdk.Membership
 import org.matrix.rustcomponents.sdk.MembershipState
+import org.matrix.rustcomponents.sdk.PushCondition
 import org.matrix.rustcomponents.sdk.PushFormat
 import org.matrix.rustcomponents.sdk.PusherIdentifiers
 import org.matrix.rustcomponents.sdk.PusherKind
+import org.matrix.rustcomponents.sdk.RecoveryException
+import org.matrix.rustcomponents.sdk.RecoveryState
+import org.matrix.rustcomponents.sdk.RecoveryStateListener
 import org.matrix.rustcomponents.sdk.RequestConfigOverride
 import org.matrix.rustcomponents.sdk.Room
 import org.matrix.rustcomponents.sdk.RoomMessageLikeEvent
 import org.matrix.rustcomponents.sdk.RoomMessageLikeEventsListener
 import org.matrix.rustcomponents.sdk.RoomPreset
 import org.matrix.rustcomponents.sdk.RoomVisibility
+import org.matrix.rustcomponents.sdk.RuleKind
 import org.matrix.rustcomponents.sdk.Session
 import org.matrix.rustcomponents.sdk.ShieldState
 import org.matrix.rustcomponents.sdk.SlidingSyncVersion
 import org.matrix.rustcomponents.sdk.SlidingSyncVersionBuilder
 import org.matrix.rustcomponents.sdk.SqliteStoreBuilder
 import org.matrix.rustcomponents.sdk.SyncSettingsV2
-import org.matrix.rustcomponents.sdk.PushCondition
-import org.matrix.rustcomponents.sdk.RecoveryException
-import org.matrix.rustcomponents.sdk.RecoveryState
-import org.matrix.rustcomponents.sdk.RecoveryStateListener
-import org.matrix.rustcomponents.sdk.RuleKind
 import org.matrix.rustcomponents.sdk.TaskHandle
 import org.matrix.rustcomponents.sdk.VerificationState
 import uniffi.matrix_sdk_base.EncryptionState
@@ -327,6 +327,7 @@ class MatrixSession(
                 is CrossSigningResetAuthType.Uiaa -> handle.reset(
                     AuthData.Password(AuthDataPasswordDetails(userId, password, auth.info.session)),
                 )
+
                 else -> {
                     Log.w(TAG, "сброс ключей подписи требует входа через браузер, пропущен")
                     handle.cancel()
@@ -399,7 +400,9 @@ class MatrixSession(
 
     private object RecoveryProgressLog : EnableRecoveryProgressListener {
         override fun onUpdate(status: EnableRecoveryProgress) {
-            if (status is EnableRecoveryProgress.RoomKeyUploadError) Log.w(TAG, "ключи комнат не выгружены в резервную копию")
+            if (status is EnableRecoveryProgress.RoomKeyUploadError) {
+                Log.w(TAG, "ключи комнат не выгружены в резервную копию")
+            }
         }
     }
 
@@ -579,7 +582,9 @@ class MatrixSession(
         val c = client ?: error("нет сессии")
         c.setPusher(
             identifiers = PusherIdentifiers(pushkey = endpoint, appId = PUSH_APP_ID),
-            kind = PusherKind.Http(HttpPusherData(url = gatewayUrl, format = PushFormat.EVENT_ID_ONLY, defaultPayload = null)),
+            kind = PusherKind.Http(
+                HttpPusherData(url = gatewayUrl, format = PushFormat.EVENT_ID_ONLY, defaultPayload = null),
+            ),
             appDisplayName = "Matrix Geo",
             deviceDisplayName = Build.MODEL,
             profileTag = null,
@@ -857,8 +862,11 @@ class MatrixSession(
     // различаются по полям содержимого.
     private fun typeOf(e: RoomMessageLikeEvent, content: JSONObject): String = when (e.eventType) {
         MessageLikeEventType.Beacon -> Beacon.BEACON_TYPE
+
         MessageLikeEventType.RoomMessage -> "m.room.message"
+
         in VERIFICATION_TYPES -> "m.key.verification"
+
         else -> when {
             content.has("points") -> Beacon.TRACK_TYPE
             content.has("action") -> Beacon.COMMAND_TYPE

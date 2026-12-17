@@ -31,7 +31,10 @@ class MicrogSourceTest {
 
     @Test
     fun fixComesFromInstalledMicrog(): Unit = runBlocking {
-        instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.ACCESS_FINE_LOCATION)
+        instrumentation.uiAutomation.grantRuntimePermission(
+            context.packageName,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+        )
         val target = MicrogLocationSource.findTarget(context)
         assertNotNull("сервисы microG не найдены", target)
         InstrumentationRegistry.getArguments().getString("expectTarget")?.let { assertEquals(it, target) }

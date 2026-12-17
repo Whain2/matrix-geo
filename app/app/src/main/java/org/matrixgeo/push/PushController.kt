@@ -21,8 +21,8 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import org.matrixgeo.GeoApp
 import org.matrixgeo.matrix.MatrixSession
-import org.matrixgeo.matrix.Role
 import org.matrixgeo.matrix.Profile
+import org.matrixgeo.matrix.Role
 import org.unifiedpush.android.connector.FailedReason
 import org.unifiedpush.android.connector.UnifiedPush
 import java.util.concurrent.atomic.AtomicInteger
@@ -93,10 +93,12 @@ class PushController(private val app: GeoApp) {
         val distributors = _state.value.distributors
         when {
             saved != null -> UnifiedPush.register(app, messageForDistributor = "Matrix Geo")
+
             distributors.size == 1 -> {
                 UnifiedPush.saveDistributor(app, distributors.first())
                 UnifiedPush.register(app, messageForDistributor = "Matrix Geo")
             }
+
             else -> Log.i(TAG, "распределитель не выбран, найдено ${distributors.size}")
         }
         refreshDistributors()
