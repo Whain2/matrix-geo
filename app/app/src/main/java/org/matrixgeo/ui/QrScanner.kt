@@ -9,21 +9,35 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.BarcodeFormat
@@ -33,37 +47,11 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.ReaderException
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
+import org.matrixgeo.R
 import org.matrixgeo.matrix.PairingCode
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-
-/** Кнопка сканера; разрешение на камеру спрашивается по нажатию, а не заранее. */
-@Composable
-fun ScanCodeButton(onCode: (PairingCode) -> Unit) {
-    val context = LocalContext.current
-    var scanning by rememberSaveable { mutableStateOf(false) }
-    var denied by rememberSaveable { mutableStateOf(false) }
-    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        scanning = granted
-        denied = !granted
-    }
-    if (scanning) {
-        QrScanner(
-            onCode = { code ->
-                scanning = false
-                onCode(code)
-            },
-            onClose = { scanning = false },
-        )
-        return
-    }
-    OutlinedButton(onClick = {
-        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-        if (granted) scanning = true else ask.launch(Manifest.permission.CAMERA)
-    }) { Text("Сканировать QR-код") }
-    if (denied) Text("Нет доступа к камере")
-}
 
 /**
  * Сканер кода связывания. Не каждая системная камера открывает ссылку со своей
@@ -77,9 +65,12 @@ fun QrScanner(onCode: (PairingCode) -> Unit, onClose: () -> Unit) {
     val owner = LocalLifecycleOwner.current
     val previewView = remember { PreviewView(context) }
     val done = remember { AtomicBoolean(false) }
-    val executor = remember { Executors.newSingleThreadExecutor() }
+    val currentOnCode by rememberUpdatedState(onCode)
 
     DisposableEffect(owner) {
+        // Исполнитель живёт столько же, сколько привязка камеры: созданный вне
+        // эффекта, после смены owner он достался бы новой привязке уже закрытым.
+        val executor = Executors.newSingleThreadExecutor()
         // Камера отдаётся асинхронно. Если сканер закрыли раньше, привязывать её
         // нельзя: она осталась бы включённой до конца жизни экрана.
         var active = true
@@ -98,7 +89,7 @@ fun QrScanner(onCode: (PairingCode) -> Unit, onClose: () -> Unit) {
                 }
                 val code = text?.let(PairingCode::parse)
                 if (code != null && done.compareAndSet(false, true)) {
-                    ContextCompat.getMainExecutor(context).execute { onCode(code) }
+                    ContextCompat.getMainExecutor(context).execute { currentOnCode(code) }
                 }
             }
             provider.unbindAll()
@@ -111,10 +102,24 @@ fun QrScanner(onCode: (PairingCode) -> Unit, onClose: () -> Unit) {
         }
     }
 
-    Column {
-        Text("Наведите камеру на QR-код на экране собеседника")
-        AndroidView({ previewView }, Modifier.fillMaxWidth().aspectRatio(3f / 4f))
-        OutlinedButton(onClick = onClose) { Text("Отмена") }
+    Surface(Modifier.fillMaxSize(), color = Color.Black) {
+        Box(Modifier.safeDrawingPadding()) {
+            AndroidView({ previewView }, Modifier.fillMaxSize())
+            Text(
+                "Наведите на QR-код собеседника",
+                Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(24.dp),
+                color = Color.White,
+                style = MaterialTheme.typography.titleMedium,
+            )
+            FilledTonalButton(
+                onClick = onClose,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(24.dp),
+            ) { Text("Отмена") }
+        }
     }
 }
 

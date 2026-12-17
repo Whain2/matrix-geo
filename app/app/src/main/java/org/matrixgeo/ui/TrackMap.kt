@@ -1,7 +1,10 @@
 package org.matrixgeo.ui
 
 import android.annotation.SuppressLint
+import android.view.Gravity
 import android.view.MotionEvent
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -11,7 +14,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -33,6 +39,7 @@ import org.maplibre.android.style.layers.PropertyFactory
 import org.maplibre.android.style.sources.GeoJsonOptions
 import org.maplibre.android.style.sources.GeoJsonSource
 import org.matrixgeo.data.TrackPoint
+import org.matrixgeo.ui.theme.MapTrackColor
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -47,7 +54,13 @@ import kotlin.math.sin
  * onStart/onStop карта не освобождает GL-контекст и не перестаёт рисовать в фоне.
  */
 @Composable
-fun TrackMap(points: List<TrackPoint>, follow: Boolean, onUserMoved: () -> Unit, modifier: Modifier) {
+fun TrackMap(
+    points: List<TrackPoint>,
+    follow: Boolean,
+    onUserMoved: () -> Unit,
+    description: String,
+    modifier: Modifier,
+) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val userMoved by rememberUpdatedState(onUserMoved)
@@ -79,6 +92,18 @@ fun TrackMap(points: List<TrackPoint>, follow: Boolean, onUserMoved: () -> Unit,
         }
     }
 
+    // Карта лежит под строкой состояния, а низ закрывает карточка точки, поэтому
+    // атрибуция OpenStreetMap переносится вверх, под строку состояния: прятать её
+    // лицензия данных не разрешает.
+    val density = LocalDensity.current
+    val statusBar = WindowInsets.statusBars.getTop(density)
+    LaunchedEffect(map, statusBar) {
+        val m = map ?: return@LaunchedEffect
+        val gap = with(density) { 8.dp.roundToPx() }
+        m.uiSettings.attributionGravity = Gravity.TOP or Gravity.END
+        m.uiSettings.setAttributionMargins(0, statusBar + gap, gap, 0)
+    }
+
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -99,7 +124,8 @@ fun TrackMap(points: List<TrackPoint>, follow: Boolean, onUserMoved: () -> Unit,
         }
     }
 
-    AndroidView(factory = { mapView }, modifier = modifier)
+    // Без своего описания TalkBack читает английскую подсказку MapLibre о жестах.
+    AndroidView(factory = { mapView }, modifier = modifier, update = { it.contentDescription = description })
 
     LaunchedEffect(style, points, follow) {
         val s = style ?: return@LaunchedEffect
@@ -113,6 +139,7 @@ fun TrackMap(points: List<TrackPoint>, follow: Boolean, onUserMoved: () -> Unit,
                 fittedFor = key
                 m.moveCamera(fitCamera(ordered))
             }
+
             follow -> m.animateCamera(CameraUpdateFactory.newLatLng(LatLng(last.fix.point.lat, last.fix.point.lon)))
         }
     }
@@ -128,15 +155,14 @@ private fun MapView.disallowParentScroll() {
     }
 }
 
-private fun fitCamera(ordered: List<TrackPoint>) =
-    if (ordered.size == 1) {
-        CameraUpdateFactory.newLatLngZoom(LatLng(ordered[0].fix.point.lat, ordered[0].fix.point.lon), SINGLE_POINT_ZOOM)
-    } else {
-        val bounds = LatLngBounds.Builder()
-            .includes(ordered.map { LatLng(it.fix.point.lat, it.fix.point.lon) })
-            .build()
-        CameraUpdateFactory.newLatLngBounds(bounds, FIT_PADDING_PX)
-    }
+private fun fitCamera(ordered: List<TrackPoint>) = if (ordered.size == 1) {
+    CameraUpdateFactory.newLatLngZoom(LatLng(ordered[0].fix.point.lat, ordered[0].fix.point.lon), SINGLE_POINT_ZOOM)
+} else {
+    val bounds = LatLngBounds.Builder()
+        .includes(ordered.map { LatLng(it.fix.point.lat, it.fix.point.lon) })
+        .build()
+    CameraUpdateFactory.newLatLngBounds(bounds, FIT_PADDING_PX)
+}
 
 private fun addTrackLayers(s: Style) {
     // lineMetrics нужен для градиента вдоль линии (line-progress).
@@ -183,7 +209,7 @@ private fun addTrackLayers(s: Style) {
     s.addLayer(
         CircleLayer(SRC_LAST, SRC_LAST).withProperties(
             PropertyFactory.circleRadius(8f),
-            PropertyFactory.circleColor(COLOR_LAST),
+            PropertyFactory.circleColor(COLOR_NEW),
             PropertyFactory.circleStrokeColor(COLOR_WHITE),
             PropertyFactory.circleStrokeWidth(2f),
         ),
@@ -194,9 +220,12 @@ private fun updateSources(s: Style, ordered: List<TrackPoint>) {
     val first = ordered.firstOrNull()?.fix?.ts ?: 0L
     val span = ((ordered.lastOrNull()?.fix?.ts ?: 0L) - first).coerceAtLeast(1L).toDouble()
     val coords = JSONArray().apply { ordered.forEach { put(lonLat(it)) } }
-    s.getSourceAs<GeoJsonSource>(SRC_LINE)?.setGeoJson(
-        if (ordered.size < 2) EMPTY else feature(JSONObject().put("type", "LineString").put("coordinates", coords)).toString(),
-    )
+    val line = if (ordered.size < 2) {
+        EMPTY
+    } else {
+        feature(JSONObject().put("type", "LineString").put("coordinates", coords)).toString()
+    }
+    s.getSourceAs<GeoJsonSource>(SRC_LINE)?.setGeoJson(line)
     s.getSourceAs<GeoJsonSource>(SRC_POINTS)?.setGeoJson(
         collection(
             ordered.map {
@@ -245,9 +274,11 @@ private const val SRC_LINE = "mg-line"
 private const val SRC_POINTS = "mg-points"
 private const val SRC_ACC = "mg-acc"
 private const val SRC_LAST = "mg-last"
-private const val COLOR_OLD = 0xFF9EC9F5.toInt()
-private const val COLOR_NEW = 0xFF0B3D91.toInt()
-private const val COLOR_LAST = 0xFFD32F2F.toInt()
+
+// Старые точки того же цвета, только прозрачнее: второй акцентный цвет на карте
+// читался бы как отдельный смысл.
+private val COLOR_NEW = MapTrackColor.toArgb()
+private val COLOR_OLD = MapTrackColor.copy(alpha = 0.3f).toArgb()
 private const val COLOR_WHITE = 0xFFFFFFFF.toInt()
 private const val M_PER_DEG = 111_195.0
 private const val CIRCLE_STEPS = 48

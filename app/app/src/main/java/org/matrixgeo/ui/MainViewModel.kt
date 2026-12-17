@@ -3,6 +3,8 @@ package org.matrixgeo.ui
 import android.app.Application
 import android.content.Context
 import android.net.Uri
+import android.util.Log
+import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
@@ -29,18 +31,21 @@ import org.matrixgeo.share.Strategy
 import java.time.LocalDate
 import java.time.ZoneId
 
+/** Сообщение в Snackbar; с retry у него кнопка "Повторить". */
+class Notice(val text: String, val retry: (() -> Unit)? = null)
+
 class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val geo = app as GeoApp
     val session: MatrixSession = geo.matrix
     val push = geo.push
 
-    private val _actionStatus = MutableStateFlow<String?>(null)
-    val actionStatus: StateFlow<String?> = _actionStatus.asStateFlow()
+    private val _notice = MutableStateFlow<Notice?>(null)
+    val notice: StateFlow<Notice?> = _notice.asStateFlow()
 
-    /** Последние точки собеседника из базы, новые первыми. */
-    val track: StateFlow<List<TrackPoint>> = geo.db.changes
-        .map { withContext(Dispatchers.IO) { geo.db.latestTrack(TRACK_LIMIT) } }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    /** Последняя точка собеседника. */
+    val lastPoint: StateFlow<TrackPoint?> = geo.db.changes
+        .map { withContext(Dispatchers.IO) { geo.db.latestTrack(1).firstOrNull() } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     private val uiPrefs = app.getSharedPreferences("ui", Context.MODE_PRIVATE)
 
@@ -53,12 +58,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val pickedDay = MutableStateFlow<String?>(null)
 
     /** День на карте и в выгрузке. */
-    val shownDay: StateFlow<String?> = combine(days, pickedDay) { d, picked -> picked?.takeIf { it in d } ?: d.firstOrNull() }
+    val shownDay: StateFlow<String?> = combine(days, pickedDay) { d, picked ->
+        picked?.takeIf { it in d }
+            ?: d.firstOrNull()
+    }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    /** Показан не самый новый день: карта показывает его, а не последний трек. */
+    val pastDayShown: StateFlow<Boolean> = combine(days, shownDay) { d, shown ->
+        shown != null &&
+            shown != d.firstOrNull()
+    }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
     /** Точки показанного дня, старые первыми. */
     val dayTrack: StateFlow<List<TrackPoint>> = combine(geo.db.changes, shownDay) { _, day -> day }
-        .map { day -> day?.let { withContext(Dispatchers.IO) { geo.db.trackBetween(dayStart(it), dayStart(it, 1)) } } ?: emptyList() }
+        .map { day ->
+            day?.let { withContext(Dispatchers.IO) { geo.db.trackBetween(dayStart(it), dayStart(it, 1)) } }
+                ?: emptyList()
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     private val _follow = MutableStateFlow(true)
@@ -74,9 +92,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _historyDays = MutableStateFlow(geo.observer.historyDays)
     val historyDays: StateFlow<Int> = _historyDays.asStateFlow()
 
+    // Опрос раз в 5 с без экономии нужен только для сравнения в замерах и не сохраняется.
+    private val _continuousPolling = MutableStateFlow(false)
+    val continuousPolling: StateFlow<Boolean> = _continuousPolling.asStateFlow()
+
+    private val _locating = MutableStateFlow(false)
+
+    /** Запрос точки отправлен, ответ ещё не пришёл. */
+    val locating: StateFlow<Boolean> = _locating.asStateFlow()
+
     fun showDay(day: String) {
         pickedDay.value = day
         _follow.value = day == days.value.firstOrNull()
+    }
+
+    fun showLatestDay() {
+        pickedDay.value = null
+        _follow.value = true
     }
 
     fun setFollow(on: Boolean) {
@@ -84,7 +116,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setMapTiles(on: Boolean) {
-        uiPrefs.edit().putBoolean(KEY_MAP_TILES, on).apply()
+        uiPrefs.edit { putBoolean(KEY_MAP_TILES, on) }
         _mapTiles.value = on
     }
 
@@ -97,13 +129,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun exportGpx(uri: Uri) {
         val points = dayTrack.value
         val day = shownDay.value ?: return
-        runAction("Выгрузка GPX") {
+        runAction("GPX не записан") {
             withContext(Dispatchers.IO) {
                 val out = getApplication<Application>().contentResolver.openOutputStream(uri)
                     ?: error("файл не открылся")
-                out.bufferedWriter().use { Gpx.write("${session.profile?.peerUserId ?: "трек"} $day", points.map { it.fix }, it) }
+                out.bufferedWriter().use {
+                    Gpx.write("${session.profile?.peerUserId ?: "трек"} $day", points.map { it.fix }, it)
+                }
             }
-            "записано точек: ${points.size}"
+            // Файл уходит в чужое приложение, на экране его запись не видна.
+            "Записано точек: ${points.size}"
         }
     }
 
@@ -113,9 +148,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun newRecoveryKey() = runAction("Ключ восстановления") {
+    // Сам ключ показывает диалог, отдельное сообщение не нужно.
+    fun newRecoveryKey() = runAction("Ключ не создан") {
         session.newRecoveryKey()
-        "выдан, запишите его"
+        null
     }
 
     fun logout() {
@@ -130,41 +166,74 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             push.unregisterForLogout()
             session.logout()
             withContext(Dispatchers.IO) { geo.db.clearAll() }
-            _actionStatus.value = null
+            _notice.value = null
         }
     }
 
-    fun ensureRoom() = runAction("Комната") { "готова: ${session.ensureRoom()}" }
-
     fun startShare(durationMs: Long, strategy: Strategy) {
-        _actionStatus.value = null
+        _notice.value = null
         ShareService.start(getApplication(), durationMs, strategy)
     }
 
     fun stopShare() = ShareService.stop(getApplication())
 
-    fun locateNow() = runAction("Запрос точки") {
-        "отправлен, событие ${session.sendCommand(Beacon.CMD_LOCATE_NOW)}"
+    /**
+     * Просит отправителя прислать точку сейчас. Пока ответа нет, кнопка неактивна:
+     * успех виден новой точкой на карте, сообщение появляется только при ошибке.
+     */
+    fun locateNow() {
+        if (_locating.value) return
+        _locating.value = true
+        viewModelScope.launch {
+            try {
+                val sentAt = System.currentTimeMillis()
+                session.sendCommand(Beacon.CMD_LOCATE_NOW)
+                val answered = withTimeoutOrNull(LOCATE_WAIT_MS) {
+                    lastPoint.first { (it?.receivedAt ?: 0L) >= sentAt }
+                }
+                if (answered == null) _notice.value = Notice("Точка не пришла", ::locateNow)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "запрос точки не отправлен", e)
+                _notice.value = Notice("Запрос не отправлен", ::locateNow)
+            } finally {
+                _locating.value = false
+            }
+        }
     }
 
     fun notice(text: String) {
-        _actionStatus.value = text
+        _notice.value = Notice(text)
+    }
+
+    fun noticeShown() {
+        _notice.value = null
+    }
+
+    fun setContinuousPolling(on: Boolean) {
+        _continuousPolling.value = on
     }
 
     fun clearTrack() {
         viewModelScope.launch(Dispatchers.IO) { geo.db.clearTrack() }
     }
 
-    private fun runAction(name: String, block: suspend () -> String) {
+    /**
+     * Действие в фоне; итог уходит в Snackbar, null - без сообщения. При ошибке на
+     * экране только failure, подробности в журнале.
+     */
+    private fun runAction(failure: String, block: suspend () -> String?) {
         viewModelScope.launch {
-            _actionStatus.value = "$name: выполняется"
-            _actionStatus.value = try {
-                "$name: ${block()}"
+            val text = try {
+                block()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                "$name: ошибка: ${e.message ?: e.javaClass.simpleName}"
+                Log.w(TAG, failure, e)
+                failure
             }
+            _notice.value = text?.let { Notice(it) }
         }
     }
 
@@ -172,10 +241,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         LocalDate.parse(day).plusDays(plusDays).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
 
     private companion object {
-        const val TRACK_LIMIT = 500
+        const val TAG = "MainViewModel"
         const val KEY_MAP_TILES = "map_tiles"
 
         // Служба ждёт отправки последних точек до 15 с, плюс beacon_info.
         const val STOP_WAIT_MS = 25_000L
+
+        // Отправитель ищет точку до 60 с после команды, ещё 15 с на доставку обоих событий.
+        const val LOCATE_WAIT_MS = 75_000L
     }
 }

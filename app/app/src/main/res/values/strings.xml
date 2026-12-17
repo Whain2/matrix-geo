@@ -1,4 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Matrix Geo</string>
+
+    <!-- Строки MapLibre: без замены TalkBack читает их на карте по-английски. -->
+    <string name="maplibre_attributionsIconContentDescription">Источники данных карты</string>
+    <string name="maplibre_attributionsDialogTitle">Данные карты</string>
+    <string name="maplibre_attributionErrorNoBrowser">Нет браузера, ссылка не откроется</string>
+    <string name="maplibre_compassContentDescription">Компас, повернуть карту на север</string>
+    <string name="maplibre_mapActionDescription">Карта. Сдвиг двумя пальцами, масштаб щипком</string>
 </resources>

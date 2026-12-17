@@ -4,3 +4,7 @@ build/
 local.properties
 *.apk
 *.aab
+
+# Пакет для tools/theme-colors.mjs ставится на время генерации цветов.
+tools/node_modules/
+tools/package*.json
