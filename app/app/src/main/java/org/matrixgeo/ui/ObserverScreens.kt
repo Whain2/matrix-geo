@@ -167,8 +167,8 @@ private fun LastPointCard(
         }
         if (peerVerified == false) {
             ActionLine(
-                "Собеседник не проверен",
-                "Сверить",
+                "Шифрование не проверено",
+                "Проверить",
                 Modifier.padding(start = 16.dp, end = 8.dp),
                 onOpenSettings,
             )

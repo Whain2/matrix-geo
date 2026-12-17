@@ -14,6 +14,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -33,6 +34,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -66,6 +68,7 @@ fun LoginScreen(vm: MainViewModel, error: String?, busy: Boolean) {
     var peer by rememberSaveable { mutableStateOf(StandDefaults.peerFor(Role.SENDER)) }
     var editPeer by rememberSaveable { mutableStateOf(false) }
     val code by vm.session.verification.incomingCode.collectAsStateWithLifecycle()
+    val approvalUrl by vm.session.resetApproval.collectAsStateWithLifecycle()
 
     // Код связывания задаёт сервер и собеседника, роль берётся обратная его роли.
     LaunchedEffect(code) {
@@ -155,6 +158,22 @@ fun LoginScreen(vm: MainViewModel, error: String?, busy: Boolean) {
             }
         }
     }
+    approvalUrl?.let { ResetApprovalDialog(it) }
+}
+
+/**
+ * Вход без ключа восстановления пересоздаёт ключи шифрования, и сервер со входом
+ * через MAS просит подтвердить это на своём сайте. Вход ждёт до 2 минут.
+ */
+@Composable
+private fun ResetApprovalDialog(url: String) {
+    val uriHandler = LocalUriHandler.current
+    AlertDialog(
+        onDismissRequest = {},
+        title = { Text("Подтвердите на сайте сервера") },
+        text = { Text("Без ключа восстановления сервер просит подтвердить новые ключи шифрования.") },
+        confirmButton = { TextButton(onClick = { uriHandler.openUri(url) }) { Text("Открыть сайт") } },
+    )
 }
 
 /** Собеседник и сервер одной строкой: обычно они уже подставлены из кода или по роли. */

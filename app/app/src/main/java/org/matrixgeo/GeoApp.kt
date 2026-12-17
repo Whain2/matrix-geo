@@ -1,6 +1,7 @@
 package org.matrixgeo
 
 import android.app.Application
+import android.content.pm.ApplicationInfo
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -11,6 +12,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import org.matrix.rustcomponents.sdk.LogLevel
+import org.matrix.rustcomponents.sdk.TracingConfiguration
+import org.matrix.rustcomponents.sdk.initPlatform
+import org.matrix.rustsdk.Android
 import org.matrixgeo.data.GeoDb
 import org.matrixgeo.matrix.MatrixSession
 import org.matrixgeo.matrix.SessionStore
@@ -45,6 +50,16 @@ class GeoApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // Сертификаты HTTPS SDK проверяет хранилищем Android, и до первого запроса
+        // ему нужен Context. JNI-функцию init система ищет только в библиотеках,
+        // загруженных System.loadLibrary, а SDK загружает свою через JNA.
+        System.loadLibrary("matrix_sdk_ffi")
+        Android.init(this)
+        // Журнал SDK в logcat только в отладочной сборке: без него причина сетевой
+        // ошибки или застрявшей сверки видна одной строкой исключения.
+        if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+            initPlatform(TracingConfiguration(LogLevel.INFO, emptyList(), emptyList(), true, null, null), false)
+        }
         db = GeoDb(this)
         shareStore = ShareStore(this)
         matrix = MatrixSession(this, SessionStore(this), scope)

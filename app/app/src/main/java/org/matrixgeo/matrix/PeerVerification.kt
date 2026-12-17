@@ -35,11 +35,14 @@ import org.matrixgeo.matrix.PairingMac.Side
  * видят и другие клиенты.
  */
 class PeerVerification(private val scope: CoroutineScope, private val transport: Transport) {
-    /** Что сверке по QR нужно от сессии: комната с собеседником и отправка подписи. */
+    /** Что проверке нужно от сессии: комната с собеседником, отправка подписи и смена ключа комнаты. */
     interface Transport {
         suspend fun prepareRoom()
 
         suspend fun sendPairMac(mac: String)
+
+        /** Следующие события комнаты уйдут с новым ключом Megolm. */
+        suspend fun newRoomKey()
     }
 
     sealed interface Step {
@@ -106,12 +109,18 @@ class PeerVerification(private val scope: CoroutineScope, private val transport:
         _peerVerified.value = null
     }
 
-    /** Без fromServer читается только локальное хранилище, без запроса к серверу. */
+    /**
+     * Без fromServer читается только локальное хранилище. Пока ключей собеседника
+     * в нём нет, запрос всё равно идёт на сервер: если собеседник впервые вошёл
+     * позже этого устройства, локально его ключи не появятся, и состояние
+     * осталось бы "Проверяется" до перезапуска.
+     */
     suspend fun refresh(fromServer: Boolean = false) {
         val c = client ?: return
         val p = peer ?: return
+        val ask = fromServer || _peerVerified.value == null
         _peerVerified.value = try {
-            c.encryption().userIdentity(p, fromServer)?.isVerified()
+            c.encryption().userIdentity(p, ask)?.isVerified()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -137,7 +146,7 @@ class PeerVerification(private val scope: CoroutineScope, private val transport:
 
     fun decline() = act("отказ") {
         it.declineVerification()
-        _step.value = Step.Failed("Эмодзи не совпали, сверка отменена")
+        _step.value = Step.Failed("Эмодзи не совпали, проверка отменена")
     }
 
     fun cancel() = act("отмена") {
@@ -233,7 +242,7 @@ class PeerVerification(private val scope: CoroutineScope, private val transport:
                 act("отказ по коду") {
                     synchronized(pairingLock) { pairing = null }
                     it.declineVerification()
-                    _step.value = Step.Failed("Эмодзи у собеседника другие, сверка отменена")
+                    _step.value = Step.Failed("Эмодзи у собеседника другие, проверка отменена")
                 }
             }
         }
@@ -284,7 +293,7 @@ class PeerVerification(private val scope: CoroutineScope, private val transport:
 
         override fun didReceiveVerificationData(data: SessionVerificationData) {
             if (data !is SessionVerificationData.Emojis) {
-                _step.value = Step.Failed("Сверка числами не поддерживается")
+                _step.value = Step.Failed("Проверка числами не поддерживается")
                 return
             }
             val pr = activePairing()
@@ -305,13 +314,25 @@ class PeerVerification(private val scope: CoroutineScope, private val transport:
 
         override fun didCancel() {
             synchronized(pairingLock) { pairing = null }
-            _step.value = Step.Failed("Сверка отменена")
+            _step.value = Step.Failed("Проверка отменена")
         }
 
         override fun didFinish() {
             synchronized(pairingLock) { pairing = null }
             _step.value = Step.Done
-            scope.launch { refresh() }
+            scope.launch {
+                refresh()
+                // События проверки шли в комнате, и собеседник получил ключ комнаты
+                // ещё до её конца. SDK не пересчитывает доверие к уже полученному
+                // ключу, поэтому до его смены точки помечались бы непроверенными.
+                try {
+                    transport.newRoomKey()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "ключ комнаты не сменён", e)
+                }
+            }
         }
     }
 

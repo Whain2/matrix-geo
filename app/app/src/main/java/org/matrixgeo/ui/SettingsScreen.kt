@@ -25,9 +25,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -35,6 +38,7 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -42,9 +46,11 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
@@ -53,6 +59,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.matrix.rustcomponents.sdk.RecoveryState
 import org.matrixgeo.Fmt
@@ -89,14 +96,15 @@ fun SettingsScreen(vm: MainViewModel, profile: Profile, padding: PaddingValues, 
 private fun PeerSection(vm: MainViewModel, profile: Profile) {
     val v = vm.session.verification
     val verified by v.peerVerified.collectAsStateWithLifecycle()
+    var methods by rememberSaveable { mutableStateOf(false) }
 
     SectionTitle("Собеседник")
     ListItem(
         supportingContent = {
             Text(
                 when (verified) {
-                    true -> "Проверен"
-                    false -> "Не проверен"
+                    true -> "Шифрование проверено"
+                    false -> "Шифрование не проверено"
                     null -> "Проверяется"
                 },
             )
@@ -110,17 +118,69 @@ private fun PeerSection(vm: MainViewModel, profile: Profile) {
         },
     ) { Text(profile.peerUserId) }
     if (verified != false) return
-    // Кто показывает код, а кто его вводит, неважно: сверка симметрична.
-    Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { v.showCode(profile.homeserverUrl, profile.role) }) {
-                Icon(painterResource(R.drawable.ms_qr_code_2), contentDescription = null)
-                Text("Показать код", Modifier.padding(start = 8.dp))
+    Column(Modifier.padding(horizontal = 16.dp)) {
+        CodeInput(onCode = v::offerCode) { scan, type ->
+            OutlinedButton(onClick = { methods = true }) { Text("Проверить шифрование") }
+            if (methods) {
+                VerifyMethodsSheet(
+                    onDismiss = { methods = false },
+                    onShowCode = { v.showCode(profile.homeserverUrl, profile.role) },
+                    onScan = scan,
+                    onType = type,
+                    onEmoji = v::request,
+                )
             }
-            TextButton(onClick = v::request) { Text("Сверить по эмодзи") }
         }
-        CodeInput(onCode = v::offerCode)
     }
+}
+
+/**
+ * Способы проверки ключей собеседника. Кто показывает код, а кто его вводит,
+ * неважно: проверка симметрична. Эмодзи нужны, когда код передать нечем, но
+ * есть голосовая связь.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun VerifyMethodsSheet(
+    onDismiss: () -> Unit,
+    onShowCode: () -> Unit,
+    onScan: () -> Unit,
+    onType: () -> Unit,
+    onEmoji: () -> Unit,
+) {
+    val state = rememberModalBottomSheetState()
+    val scope = rememberCoroutineScope()
+    // Действие после того, как панель уехала: иначе диалог или запрос разрешения
+    // камеры открывается под ней.
+    val pick = { action: () -> Unit ->
+        scope.launch { state.hide() }.invokeOnCompletion {
+            onDismiss()
+            action()
+        }
+    }
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state) {
+        Text(
+            "Проверить шифрование",
+            Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            style = MaterialTheme.typography.titleMedium,
+        )
+        Method(R.drawable.ms_qr_code_2, "Показать код", "Собеседник сканирует его или вводит") { pick(onShowCode) }
+        Method(R.drawable.ms_qr_code_scanner, "Сканировать QR", "С экрана собеседника") { pick(onScan) }
+        Method(R.drawable.ms_content_paste, "Ввести код", "Присланный собеседником") { pick(onType) }
+        Method(R.drawable.ms_mood, "Сравнить эмодзи", "Вместе с собеседником, например по телефону") { pick(onEmoji) }
+        Spacer(Modifier.height(16.dp))
+    }
+}
+
+@Composable
+private fun Method(icon: Int, title: String, hint: String, onClick: () -> Unit) {
+    ListItem(
+        onClick = onClick,
+        leadingContent = { Icon(painterResource(icon), contentDescription = null) },
+        supportingContent = { Text(hint) },
+        // Строки лежат на панели и берут её фон, а не свой.
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+    ) { Text(title) }
 }
 
 @Composable

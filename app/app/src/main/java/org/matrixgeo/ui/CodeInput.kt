@@ -42,7 +42,15 @@ import org.matrixgeo.matrix.PairingCode
  * нажатию, а не заранее.
  */
 @Composable
-fun CodeInput(onCode: (PairingCode) -> Unit, enabled: Boolean = true) {
+fun CodeInput(
+    onCode: (PairingCode) -> Unit,
+    enabled: Boolean = true,
+    // Кнопки открытия сканера и ввода: на экране входа это строка кнопок, в
+    // настройках пункты панели проверки шифрования. Диалоги и состояние общие.
+    buttons: @Composable (scan: () -> Unit, type: () -> Unit) -> Unit = { scan, type ->
+        CodeButtons(scan, type, enabled)
+    },
+) {
     val context = LocalContext.current
     var scanning by rememberSaveable { mutableStateOf(false) }
     var typing by rememberSaveable { mutableStateOf(false) }
@@ -52,17 +60,14 @@ fun CodeInput(onCode: (PairingCode) -> Unit, enabled: Boolean = true) {
         cameraDenied = !granted
     }
 
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton(enabled = enabled, onClick = {
+    buttons(
+        {
             val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
                 PackageManager.PERMISSION_GRANTED
             if (granted) scanning = true else askCamera.launch(Manifest.permission.CAMERA)
-        }) {
-            Icon(painterResource(R.drawable.ms_qr_code_scanner), contentDescription = null)
-            Text("Сканировать QR", Modifier.padding(start = 8.dp))
-        }
-        TextButton(onClick = { typing = true }, enabled = enabled) { Text("Ввести код") }
-    }
+        },
+        { typing = true },
+    )
     if (cameraDenied) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Нет доступа к камере", Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
@@ -92,6 +97,17 @@ fun CodeInput(onCode: (PairingCode) -> Unit, enabled: Boolean = true) {
             },
             onDismiss = { typing = false },
         )
+    }
+}
+
+@Composable
+private fun CodeButtons(scan: () -> Unit, type: () -> Unit, enabled: Boolean) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(onClick = scan, enabled = enabled) {
+            Icon(painterResource(R.drawable.ms_qr_code_scanner), contentDescription = null)
+            Text("Сканировать QR", Modifier.padding(start = 8.dp))
+        }
+        TextButton(onClick = type, enabled = enabled) { Text("Ввести код") }
     }
 }
 

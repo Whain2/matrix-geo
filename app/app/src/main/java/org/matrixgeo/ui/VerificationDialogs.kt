@@ -50,13 +50,13 @@ fun VerificationDialogs(vm: MainViewModel, profile: Profile) {
 
         is Step.Incoming -> AlertDialog(
             onDismissRequest = {},
-            title = { Text("Запрос сверки") },
+            title = { Text("Запрос проверки шифрования") },
             text = { Text("От ${s.sender}") },
             confirmButton = { TextButton(onClick = { v.accept(s) }) { Text("Принять") } },
             dismissButton = { TextButton(onClick = v::cancel) { Text("Отклонить") } },
         )
 
-        // Обмен ключами и сверка по коду идут без участия пользователя, шаги ему не важны.
+        // Обмен ключами и проверка по коду идут без участия пользователя, шаги ему не важны.
         Step.Accepted, Step.Comparing -> WaitDialog(null, v::cancel)
 
         is Step.Emojis -> EmojiDialog(s, v)
@@ -65,20 +65,20 @@ fun VerificationDialogs(vm: MainViewModel, profile: Profile) {
 
         Step.Done -> AlertDialog(
             onDismissRequest = v::reset,
-            title = { Text("Собеседник проверен") },
+            title = { Text("Шифрование проверено") },
             confirmButton = { TextButton(onClick = v::reset) { Text("Готово") } },
         )
 
         is Step.Failed -> AlertDialog(
             onDismissRequest = v::reset,
-            title = { Text("Сверка не удалась") },
+            title = { Text("Проверка не удалась") },
             text = s.reason?.let { reason -> { Text(reason) } },
             confirmButton = { TextButton(onClick = v::reset) { Text("Закрыть") } },
         )
     }
 }
 
-/** Код мог прислать кто угодно, поэтому сверка начинается только кнопкой. */
+/** Код мог прислать кто угодно, поэтому проверка начинается только кнопкой. */
 @Composable
 private fun IncomingCodeDialog(code: PairingCode, profile: Profile, v: PeerVerification) {
     val ours = code.userId == profile.peerUserId
@@ -96,7 +96,7 @@ private fun IncomingCodeDialog(code: PairingCode, profile: Profile, v: PeerVerif
             }
         },
         confirmButton = {
-            if (ours) TextButton(onClick = { v.startWithCode(code) }) { Text("Сверить") }
+            if (ours) TextButton(onClick = { v.startWithCode(code) }) { Text("Проверить") }
         },
         dismissButton = { TextButton(onClick = v::dropCode) { Text(if (ours) "Отмена" else "Закрыть") } },
     )
@@ -149,7 +149,7 @@ private fun EmojiDialog(s: Step.Emojis, v: PeerVerification) {
 private fun WaitDialog(text: String?, onCancel: () -> Unit) {
     AlertDialog(
         onDismissRequest = {},
-        title = { Text("Сверка") },
+        title = { Text("Проверка шифрования") },
         text = {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 CircularProgressIndicator(Modifier.size(24.dp))

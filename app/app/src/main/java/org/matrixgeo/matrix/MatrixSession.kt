@@ -180,6 +180,11 @@ class MatrixSession(
                 val content = JSONObject().put("mac", mac).toString()
                 withEncryptedRoom(c, ensureRoom()) { r -> r.sendRaw(PairingMac.EVENT_TYPE, content, REQUEST) }
             }
+
+            override suspend fun newRoomKey() {
+                val c = client ?: return
+                c.getRoom(profile?.roomId ?: return)?.use { it.discardRoomKey() }
+            }
         },
     )
 
@@ -191,6 +196,15 @@ class MatrixSession(
      * защищает, и копия потеряла бы смысл.
      */
     val newRecoveryKey: StateFlow<String?> = _newRecoveryKey.asStateFlow()
+
+    private val _resetApproval = MutableStateFlow<String?>(null)
+
+    /**
+     * Адрес страницы сервера, где человек подтверждает сброс ключей подписи, пока
+     * вход его ждёт. Так устроены серверы со входом через MAS (matrix.org): пароль
+     * для сброса они не принимают.
+     */
+    val resetApproval: StateFlow<String?> = _resetApproval.asStateFlow()
 
     private val _recovery = MutableStateFlow(RecoveryState.UNKNOWN)
 
@@ -219,7 +233,7 @@ class MatrixSession(
                 _state.value = State.LoggedOut
                 return false
             }
-            val c = buildClient(p.homeserverUrl, p.storeDir, p.storeKey)
+            val c = buildClient(p.storeDir, p.storeKey) { homeserverUrl(p.homeserverUrl) }
             c.restoreSession(
                 Session(
                     accessToken = p.accessToken,
@@ -242,19 +256,20 @@ class MatrixSession(
         }
     }
 
+    /** server - имя сервера ("matrix.org") или полный адрес API. */
     suspend fun login(
-        homeserverUrl: String,
+        server: String,
         username: String,
         password: String,
         role: Role,
         peerUserId: String,
         recoveryKey: String = "",
     ) = withContext(Dispatchers.IO) {
-        lock.withLock { loginLocked(homeserverUrl, username, password, role, peerUserId, recoveryKey) }
+        lock.withLock { loginLocked(server, username, password, role, peerUserId, recoveryKey) }
     }
 
     private suspend fun loginLocked(
-        homeserverUrl: String,
+        server: String,
         username: String,
         password: String,
         role: Role,
@@ -267,7 +282,11 @@ class MatrixSession(
         var c: Client? = null
         var loggedIn = false
         try {
-            c = buildClient(homeserverUrl, dirName, key)
+            // Человек вводит имя сервера ("matrix.org"), а API может жить на другом
+            // адресе: его подсказывает .well-known/matrix/client. Полный URL
+            // принимается как есть. В профиль идёт найденный адрес API, поэтому
+            // восстановление сессии от .well-known не зависит.
+            c = buildClient(dirName, key) { serverNameOrHomeserverUrl(server) }
             c.login(username, password, "matrix_geo ${Build.MODEL}", null)
             loggedIn = true
             val s = c.session()
@@ -306,6 +325,7 @@ class MatrixSession(
     // Текст для экрана входа. Подробности исключения остаются в журнале.
     private fun loginFailureText(e: Exception): String = when {
         e is RecoveryException -> "Ключ восстановления не подошёл"
+        e is IdentityNotReset -> "Без ключа восстановления нужен сброс ключей, он не подтверждён"
         e is ClientException.MatrixApi && e.code == "M_FORBIDDEN" -> "Неверное имя пользователя или пароль"
         e is ClientException.MatrixApi -> "Сервер отклонил вход"
         else -> "Вход не удался, проверьте адрес сервера и сеть"
@@ -335,7 +355,17 @@ class MatrixSession(
                 enc.recover(recoveryKey)
                 Log.i(TAG, "ключи подписи и резервная копия восстановлены ключом восстановления")
             } else {
-                resetIdentity(enc, userId, password)
+                // Без ключей подписи на этом устройстве новый ключ восстановления
+                // затёр бы хранилище секретов, где они лежат, и у учётной записи
+                // остался бы мастер-ключ, которым никто не может подписать устройство.
+                try {
+                    resetIdentity(enc, userId, password)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "ключи перекрёстной подписи не пересозданы", e)
+                    throw IdentityNotReset()
+                }
             }
         }
         try {
@@ -348,27 +378,26 @@ class MatrixSession(
     }
 
     private suspend fun resetIdentity(enc: Encryption, userId: String, password: String) {
-        try {
-            // Сброс удаляет и старую резервную копию с её ключом восстановления:
-            // она зашифрована под ключи, которых больше нет.
-            val handle = enc.resetIdentity() ?: return
-            when (val auth = handle.authType()) {
-                is CrossSigningResetAuthType.Uiaa -> handle.reset(
-                    AuthData.Password(AuthDataPasswordDetails(userId, password, auth.info.session)),
-                )
+        // Сброс удаляет и старую резервную копию с её ключом восстановления:
+        // она зашифрована под ключи, которых больше нет.
+        val handle = enc.resetIdentity() ?: return
+        when (val auth = handle.authType()) {
+            is CrossSigningResetAuthType.Uiaa -> handle.reset(
+                AuthData.Password(AuthDataPasswordDetails(userId, password, auth.info.session)),
+            )
 
-                else -> {
-                    Log.w(TAG, "сброс ключей подписи требует входа через браузер, пропущен")
-                    handle.cancel()
-                    return
+            // SDK повторяет запрос дважды в секунду, пока сервер не увидит
+            // подтверждение, и сдаётся через 2 минуты.
+            is CrossSigningResetAuthType.OAuth -> {
+                _resetApproval.value = auth.info.approvalUrl
+                try {
+                    handle.reset(auth.info.asAuthData())
+                } finally {
+                    _resetApproval.value = null
                 }
             }
-            Log.i(TAG, "ключи перекрёстной подписи пересозданы")
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "ключи перекрёстной подписи не пересозданы, сверка собеседника будет недоступна", e)
         }
+        Log.i(TAG, "ключи перекрёстной подписи пересозданы")
     }
 
     /**
@@ -386,7 +415,9 @@ class MatrixSession(
             RecoveryState.ENABLED, RecoveryState.UNKNOWN -> null
         } ?: return
         _newRecoveryKey.value = created
-        _recovery.value = enc.recoveryState()
+        // SDK в этом процессе продолжает отдавать прежнее состояние (DISABLED или
+        // INCOMPLETE) до перезапуска, и экран звал бы создать ключ ещё раз.
+        _recovery.value = RecoveryState.ENABLED
         Log.i(TAG, "резервная копия ключей включена, ключ восстановления выдан пользователю")
     }
 
@@ -419,7 +450,7 @@ class MatrixSession(
             else -> enc.enableRecovery(false, null, RecoveryProgressLog)
         }
         _newRecoveryKey.value = key
-        _recovery.value = enc.recoveryState()
+        _recovery.value = RecoveryState.ENABLED
         return key
     }
 
@@ -530,6 +561,10 @@ class MatrixSession(
         val now = System.currentTimeMillis()
         val content = Beacon.infoContent(true, now, durationMs, DESCRIPTION)
         val id = withEncryptedRoom(c, roomId) { r ->
+            // Ключ Megolm, полученный собеседником до проверки шифрования, остаётся у
+            // него непроверенным навсегда. С новым ключом на трансляцию точки
+            // помечаются по доверию на её начало, а не на время прежнего ключа.
+            r.discardRoomKey()
             r.sendStateEventRaw(Beacon.INFO_TYPE, p.userId, content.toString(), REQUEST)
         }
         val info = Beacon.Info(id, p.userId, true, now, durationMs, DESCRIPTION)
@@ -641,12 +676,16 @@ class MatrixSession(
         }
     }
 
-    private suspend fun buildClient(homeserverUrl: String, dirName: String, key: ByteArray): Client {
+    private suspend fun buildClient(
+        dirName: String,
+        key: ByteArray,
+        server: ClientBuilder.() -> ClientBuilder,
+    ): Client {
         val dir = File(sessionsDir, dirName)
         val data = File(dir, "data").apply { mkdirs() }
         val cache = File(dir, "cache").apply { mkdirs() }
         return ClientBuilder()
-            .homeserverUrl(homeserverUrl)
+            .server()
             .sqliteStore(SqliteStoreBuilder(data.path, cache.path).key(key))
             // Обычный /sync: его поддерживает любой сервер, и им же приложение
             // делает разовую синхронизацию после push.
@@ -668,7 +707,8 @@ class MatrixSession(
                 verification.attach(c, p.userId, p.peerUserId)
                 refreshRoom(c)
                 refreshBeacons(c)
-                _recovery.value = knownRecoveryState(c.encryption())
+                // После входа состояние уже выставил ensureRecovery, а SDK отдал бы устаревшее.
+                if (_recovery.value == RecoveryState.UNKNOWN) _recovery.value = knownRecoveryState(c.encryption())
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -882,6 +922,10 @@ class MatrixSession(
             val content = jsonOrNull(event.contentJson) ?: return
             val info = event.encryptionInfo
             val type = typeOf(event, content)
+            val shield = info?.shieldStateStrict
+            if (shield != null && shield !is ShieldState.None) {
+                Log.i(TAG, "событие ${event.eventId} от ${info.senderDeviceId}: $shield")
+            }
             if (type == PairingMac.EVENT_TYPE && event.sender == profile?.peerUserId) {
                 verification.onPeerMac(content.optString("mac"), event.eventId)
             }
@@ -897,7 +941,7 @@ class MatrixSession(
                     serverTs = event.timestamp.toLong(),
                     contentJson = event.contentJson,
                     encrypted = info != null,
-                    verified = info?.shieldStateStrict is ShieldState.None,
+                    verified = shield is ShieldState.None,
                 ),
             )
             if (!accepted) Log.w(TAG, "событие ${event.eventId} потеряно: буфер подписчиков полон")
@@ -987,3 +1031,6 @@ class MatrixSession(
         val REQUEST = RequestConfigOverride(retryLimit = 1u, timeout = 30_000u)
     }
 }
+
+/** Вход без ключа восстановления, при котором ключи подписи пересоздать не удалось. */
+private class IdentityNotReset : Exception("ключи перекрёстной подписи не пересозданы")

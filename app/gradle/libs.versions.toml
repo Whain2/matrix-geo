@@ -16,6 +16,8 @@ unifiedpush = "3.3.6"
 maplibre = "13.8.0"
 # Камера для сканера кода связывания, без сервисов Google.
 camerax = "1.7.0"
+# Проверка сертификатов TLS хранилищем Android для matrix-rust-sdk.
+rustlsPlatformVerifier = "0.2.0"
 
 [libraries]
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
@@ -28,6 +30,7 @@ compose-material3 = { module = "androidx.compose.material3:material3" }
 compose-ui-tooling-preview = { module = "androidx.compose.ui:ui-tooling-preview" }
 kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
 matrix-sdk-android = { module = "org.matrix.rustcomponents:sdk-android", version.ref = "matrixSdk" }
+rustls-platform-verifier = { module = "org.rustls:rustls-platform-verifier", version.ref = "rustlsPlatformVerifier" }
 androidx-lifecycle-process = { module = "androidx.lifecycle:lifecycle-process", version.ref = "lifecycle" }
 microg-location = { module = "org.microg.gms:play-services-location", version.ref = "microgLocation" }
 unifiedpush-connector = { module = "org.unifiedpush.android:connector", version.ref = "unifiedpush" }

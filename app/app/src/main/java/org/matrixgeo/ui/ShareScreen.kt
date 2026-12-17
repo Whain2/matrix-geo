@@ -111,7 +111,7 @@ fun ShareScreen(vm: MainViewModel, padding: PaddingValues, onOpenSettings: () ->
             }
         }
         if (verified == false) {
-            ActionLine("Собеседник не проверен", "Сверить", onAction = onOpenSettings)
+            ActionLine("Шифрование не проверено", "Проверить", onAction = onOpenSettings)
         }
         if (locationDenied && !share.active) {
             ActionLine("Нет доступа к местоположению", "Открыть настройки") { openAppSettings(context) }

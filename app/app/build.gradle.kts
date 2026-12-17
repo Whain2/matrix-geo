@@ -88,6 +88,7 @@ dependencies {
     implementation(libs.compose.material3)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.matrix.sdk.android)
+    implementation(libs.rustls.platform.verifier)
     implementation(libs.androidx.lifecycle.process)
     implementation(libs.microg.location) {
         exclude(group = "org.microg.gms", module = "play-services-base")
