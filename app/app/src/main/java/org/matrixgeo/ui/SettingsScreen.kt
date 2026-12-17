@@ -110,12 +110,12 @@ private fun PeerSection(vm: MainViewModel, profile: Profile) {
         },
     ) { Text(profile.peerUserId) }
     if (verified != false) return
-    // Кто показывает код, а кто его сканирует, неважно: сверка симметрична.
+    // Кто показывает код, а кто его вводит, неважно: сверка симметрична.
     Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = { v.showCode(profile.homeserverUrl, profile.role) }) {
                 Icon(painterResource(R.drawable.ms_qr_code_2), contentDescription = null)
-                Text("Показать QR", Modifier.padding(start = 8.dp))
+                Text("Показать код", Modifier.padding(start = 8.dp))
             }
             TextButton(onClick = v::request) { Text("Сверить по эмодзи") }
         }

@@ -74,6 +74,17 @@ data class PairingCode(
             return PairingCode(hs, user, role, secret)
         }
 
+        /**
+         * Код внутри произвольного текста: из мессенджера ссылка приходит с подписью
+         * или переносом строки. Берётся первая ссылка matrixgeo://pair.
+         */
+        fun find(text: String): PairingCode? = IN_TEXT.find(text)?.value?.trimEnd('.')?.let(::parse)
+
+        // Только символы, которые даёт toUri (URLEncoder и base64url): скобка, запятая
+        // или кавычка сразу за ссылкой в код не попадают. Точка в конце фразы
+        // срезается отдельно: последним в коде идёт секрет, а в base64url точки нет.
+        private val IN_TEXT = Regex("$SCHEME://$HOST\\?[A-Za-z0-9%._*+=&-]+")
+
         // Части без "=" или с пустым именем пропускаются.
         private fun parseQuery(raw: String): Map<String, String> = raw.split('&').mapNotNull { part ->
             val i = part.indexOf('=')

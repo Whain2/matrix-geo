@@ -2,10 +2,12 @@ package org.matrixgeo.ui
 
 import android.app.Activity
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.PersistableBundle
 import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
@@ -133,6 +135,16 @@ fun CopyableItem(label: String, value: String) {
 
 private fun copyPlain(context: Context, label: String, text: String) {
     context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(label, text))
+}
+
+/**
+ * Копирует секрет (ключ восстановления, код связывания). Android 13+ показывает
+ * скопированный текст во всплывающем окне; с пометкой sensitive там точки.
+ */
+fun copySecret(context: Context, label: String, text: String) {
+    val clip = ClipData.newPlainText(label, text)
+    clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
+    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
 }
 
 /**

@@ -41,6 +41,28 @@ class PairingTest {
     }
 
     @Test
+    fun codeIsFoundInsideMessageText() {
+        assertEquals(code, PairingCode.find("Код для связывания:\n${code.toUri()}\nдействует 10 минут"))
+        assertEquals(code, PairingCode.find("  ${code.toUri()}  "))
+    }
+
+    @Test
+    fun punctuationAfterCodeIsNotPartOfIt() {
+        val uri = code.toUri()
+        assertEquals(code, PairingCode.find("Код: $uri."))
+        assertEquals(code, PairingCode.find("(ссылка $uri), действует 10 минут"))
+        assertEquals(code, PairingCode.find("\"$uri\","))
+        assertEquals(code, PairingCode.find("«$uri»"))
+    }
+
+    @Test
+    fun textWithoutCodeGivesNothing() {
+        assertNull(PairingCode.find("matrixgeo://pair"))
+        assertNull(PairingCode.find("https://example.org/?v=1"))
+        assertNull(PairingCode.find(""))
+    }
+
+    @Test
     fun secretIsNotPrinted() {
         assertFalse(code.toString().contains(code.toUri().substringAfter("&s=")))
     }

@@ -1,10 +1,5 @@
 package org.matrixgeo.ui
 
-import android.content.ClipData
-import android.content.ClipDescription
-import android.content.ClipboardManager
-import android.content.Context
-import android.os.PersistableBundle
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -42,16 +37,8 @@ fun RecoveryKeyDialog(vm: MainViewModel) {
             }
         },
         dismissButton = {
-            TextButton(onClick = { copySensitive(context, k) }) { Text("Скопировать") }
+            TextButton(onClick = { copySecret(context, "ключ восстановления", k) }) { Text("Скопировать") }
         },
         confirmButton = { TextButton(onClick = vm.session::recoveryKeySaved) { Text("Готово") } },
     )
-}
-
-// Android 13+ показывает скопированный текст во всплывающем окне; с пометкой
-// sensitive вместо ключа там точки.
-private fun copySensitive(context: Context, text: String) {
-    val clip = ClipData.newPlainText("ключ восстановления", text)
-    clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
-    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
 }

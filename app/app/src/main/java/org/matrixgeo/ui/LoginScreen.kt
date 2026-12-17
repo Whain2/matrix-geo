@@ -123,7 +123,7 @@ fun LoginScreen(vm: MainViewModel, error: String?, busy: Boolean) {
         } else {
             PeerSummary(peer, homeserver, enabled = !busy, onEdit = { editPeer = true })
         }
-        if (code == null) CodeInput(onCode = vm.session.verification::offerCode)
+        if (code == null) CodeInput(onCode = vm.session.verification::offerCode, enabled = !busy)
         OutlinedTextField(
             user,
             { user = it },

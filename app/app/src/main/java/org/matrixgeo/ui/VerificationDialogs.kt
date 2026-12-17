@@ -15,6 +15,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -103,6 +104,7 @@ private fun IncomingCodeDialog(code: PairingCode, profile: Profile, v: PeerVerif
 
 @Composable
 private fun ShowCodeDialog(s: Step.ShowingCode, onClose: () -> Unit) {
+    val context = LocalContext.current
     AlertDialog(
         onDismissRequest = onClose,
         title = { Text("Код для собеседника") },
@@ -110,6 +112,9 @@ private fun ShowCodeDialog(s: Step.ShowingCode, onClose: () -> Unit) {
             Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                 QrImage(s.uri, Modifier.size(260.dp))
                 Text("Действует до ${Fmt.clock(s.until)}", style = MaterialTheme.typography.bodySmall)
+                // Код текстом для собеседника, который не рядом: его вставляют в
+                // "Ввести код" на втором телефоне.
+                TextButton(onClick = { copySecret(context, "код связывания", s.uri) }) { Text("Копировать") }
             }
         },
         confirmButton = { TextButton(onClick = onClose) { Text("Закрыть") } },

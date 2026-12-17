@@ -272,6 +272,8 @@ class ShareService : Service() {
         if (sendStop) {
             try {
                 app.matrix.stopShare(rec.roomId, rec.startTs, rec.timeoutMs)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 // Без сети наблюдатель увидит конец трансляции по истечении timeout
                 // из beacon_info.

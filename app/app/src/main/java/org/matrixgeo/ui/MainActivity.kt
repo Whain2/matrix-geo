@@ -53,12 +53,11 @@ class MainActivity : ComponentActivity() {
      * запоминается, а сверку или вход запускает человек кнопкой, видя, от кого код.
      */
     private fun takePairingCode(intent: Intent?) {
-        val data = when (intent?.action) {
-            Intent.ACTION_VIEW -> intent.dataString
-            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
-            else -> null
-        } ?: return
-        val code = PairingCode.parse(data)
+        val code = when (intent?.action) {
+            Intent.ACTION_VIEW -> intent.dataString?.let(PairingCode::parse)
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)?.let(PairingCode::find)
+            else -> return
+        }
         if (code == null) {
             Log.w("MainActivity", "ссылка не похожа на код связывания")
             return
