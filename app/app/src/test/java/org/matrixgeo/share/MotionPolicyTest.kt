@@ -158,6 +158,86 @@ class MotionPolicyTest {
     }
 
     @Test
+    fun noSignalStopsActiveRequest() {
+        val p = MotionPolicy()
+        assertTrue(p.onNoSignal())
+        assertEquals(Mode.NO_SIGNAL, p.mode)
+        assertTrue(p.request().passive)
+        assertFalse(p.onNoSignal())
+    }
+
+    @Test
+    fun firstFixAfterNoSignalIsSentAndReturnsToMoving() {
+        val p = MotionPolicy()
+        p.onNoSignal()
+        p.forceNext()
+        val d = p.onFix(fix(0.0, 600_000, acc = 80.0))
+        assertTrue(d.modeChanged)
+        assertTrue(d.send)
+        assertEquals(Mode.MOVING, p.mode)
+        assertTrue(p.request().highAccuracy)
+    }
+
+    @Test
+    fun fixAtSamePlaceAfterNoSignalMeansStationary() {
+        val p = MotionPolicy()
+        p.onFix(fix(0.0, 0))
+        p.onNoSignal()
+        assertTrue(p.onFix(fix(20.0, 600_000)).modeChanged)
+        assertEquals(Mode.STATIONARY, p.mode)
+    }
+
+    @Test
+    fun fixElsewhereAfterNoSignalMeansMoving() {
+        val p = MotionPolicy()
+        p.onFix(fix(0.0, 0))
+        p.onNoSignal()
+        assertTrue(p.onFix(fix(200.0, 600_000)).modeChanged)
+        assertEquals(Mode.MOVING, p.mode)
+    }
+
+    @Test
+    fun coarseFixDoesNotEndNoSignal() {
+        val p = MotionPolicy()
+        p.onFix(fix(0.0, 0))
+        p.onNoSignal()
+        assertFalse(p.onFix(fix(900.0, 600_000, acc = 500.0)).modeChanged)
+        assertFalse(p.onFix(fix(900.0, 610_000, acc = null)).modeChanged)
+        assertEquals(Mode.NO_SIGNAL, p.mode)
+    }
+
+    @Test
+    fun coarseFixDoesNotEndSearchWindowAndIsSentAtItsEnd() {
+        val p = MotionPolicy()
+        p.onNoSignal()
+        p.forceNext()
+        assertFalse(p.onFix(fix(0.0, 600_000, acc = 10_000.0)).send)
+        assertFalse(p.onFix(fix(0.0, 630_000, acc = 10_000.0)).send)
+        assertEquals(600_000L, p.endForced()!!.ts)
+        assertEquals(Mode.NO_SIGNAL, p.mode)
+    }
+
+    @Test
+    fun lastKnownFixDoesNotEndNoSignal() {
+        val p = MotionPolicy()
+        p.onFix(fix(0.0, 1_000))
+        p.onNoSignal()
+        assertFalse(p.onFix(fix(0.0, 1_000)).modeChanged)
+        assertEquals(Mode.NO_SIGNAL, p.mode)
+    }
+
+    @Test
+    fun noSignalChangesNeitherStationaryNorContinuous() {
+        val p = MotionPolicy()
+        for (ts in 0L..130_000L step 10_000) p.onFix(fix(0.0, ts))
+        assertFalse(p.onNoSignal())
+        assertEquals(Mode.STATIONARY, p.mode)
+        val c = MotionPolicy(Strategy.CONTINUOUS)
+        assertFalse(c.onNoSignal())
+        assertEquals(Mode.MOVING, c.mode)
+    }
+
+    @Test
     fun continuousSendsEveryFix() {
         val p = MotionPolicy(Strategy.CONTINUOUS)
         assertEquals(5_000, p.request().intervalMs)

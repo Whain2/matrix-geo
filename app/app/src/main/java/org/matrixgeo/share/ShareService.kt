@@ -77,6 +77,7 @@ data class ShareStatus(
         get() = when (mode) {
             Mode.MOVING -> "движение"
             Mode.STATIONARY -> "стоянка"
+            Mode.NO_SIGNAL -> "нет сигнала"
             null -> "запуск"
         }
 }
@@ -146,6 +147,10 @@ class ShareService : Service() {
 
     // С какого времени от microG нет точек; null, пока точки идут.
     private var silentSince: Long? = null
+
+    // Время снятия последней точной точки или начало трансляции по часам с загрузки:
+    // по нему служба решает, что сигнала нет.
+    private var lastSignalAt = 0L
 
     private val motionSensor by lazy {
         getSystemService(SensorManager::class.java).getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION)
@@ -315,6 +320,7 @@ class ShareService : Service() {
     private fun run(rec: ShareRecord) {
         activeRec = rec
         silentSince = null
+        lastSignalAt = SystemClock.elapsedRealtime()
         policy = MotionPolicy(rec.strategy)
         spec.value = policy.request()
         _status.value = ShareStatus(
@@ -411,6 +417,9 @@ class ShareService : Service() {
         if (target == null) {
             Log.w(TAG, "$NO_MICROG: нужен системный microG, org.microg.gms или app.revanced.android.gms")
             markSilent()
+            // Без microG GPS не работает, беречь нечего, а поставленный пакет должен
+            // начать присылать точки сразу, а не по будильнику.
+            lastSignalAt = SystemClock.elapsedRealtime()
             _status.update { it.copy(lastError = NO_MICROG) }
             return false
         }
@@ -434,8 +443,24 @@ class ShareService : Service() {
             Log.w(TAG, "microG отказал", e)
             val since = markSilent()
             _status.update { it.copy(lastError = "Нет точек от microG с ${Fmt.clock(since)}") }
+            checkSignal()
             return false
         }
+    }
+
+    /**
+     * Долгое отсутствие точных точек переводит политику на поиск короткими запросами.
+     * Порог больше одного срабатывания сторожа: microG, который завис или
+     * перезапустился, сначала получает повторный запрос через SOURCE_RETRY_MS.
+     */
+    private fun checkSignal() {
+        val silence = SystemClock.elapsedRealtime() - lastSignalAt
+        if (silence < NO_SIGNAL_AFTER_MS || !policy.onNoSignal()) return
+        Log.i(TAG, "точных точек нет ${silence / 1000} с, поиск короткими запросами")
+        // Идущее окно само вернёт запрос политики, когда закончится.
+        if (burstJob?.isActive != true) spec.value = policy.request()
+        updateMotionTrigger()
+        _status.update { it.copy(mode = policy.mode) }
     }
 
     /** Начало молчания источника: первое после последней точки время отказа. */
@@ -486,6 +511,7 @@ class ShareService : Service() {
         )
         if (!checkTerm(now)) return
         val rec = activeRec ?: return
+        if (policy.isGood(fix)) lastSignalAt = maxOf(lastSignalAt, loc.elapsedRealtimeNanos / 1_000_000)
         val decision = policy.onFix(fix)
         if (decision.modeChanged || (decision.send && burstJob?.isActive == true)) {
             burstJob?.cancel()
@@ -494,6 +520,8 @@ class ShareService : Service() {
         }
         _status.update { it.copy(lastFix = fix, mode = policy.mode) }
         if (decision.send) enqueue(rec, decision.sendFix ?: fix)
+        // Грубые точки сбрасывают сторож молчания, и без этой проверки он бы не сработал.
+        checkSignal()
     }
 
     // Система держит уровень заряда готовым: чтение не будит ни датчики, ни радио.
@@ -566,13 +594,18 @@ class ShareService : Service() {
         val now = System.currentTimeMillis()
         if (!checkTerm(now)) return
         scheduleHeartbeat()
+        // Задержка сторожа на спящем процессоре не идёт, будильник проверяет за него.
+        checkSignal()
         // Отсчёт от постановки точки в очередь, а не от удачной отправки: без сети
         // точки копятся с правильным временем, и лишний GPS им не нужен. Запас на
         // окно запроса нужен, иначе будильник, пришедший чуть раньше пяти минут от
         // прошлой контрольной точки, пропустил бы её и интервал вырос бы до десяти.
-        if (now - lastQueuedAt >= policy.heartbeatMs - HEARTBEAT_BURST_MS && burstJob?.isActive != true) {
-            Log.i(TAG, "давно не было точки, короткий точный запрос")
-            burst(HEARTBEAT_BURST_MS, force = true)
+        // Без сигнала в очередь уходят и грубые точки, они поиск не отменяют.
+        val noSignal = policy.mode == Mode.NO_SIGNAL
+        val due = noSignal || now - lastQueuedAt >= policy.heartbeatMs - HEARTBEAT_BURST_MS
+        if (due && burstJob?.isActive != true) {
+            Log.i(TAG, if (noSignal) "поиск сигнала" else "давно не было точки, короткий точный запрос")
+            burst(if (noSignal) NO_SIGNAL_BURST_MS else HEARTBEAT_BURST_MS, force = true)
         }
     }
 
@@ -584,21 +617,22 @@ class ShareService : Service() {
 
     private fun onMotion() {
         motionArmed = false
-        if (runJob?.isActive != true || policy.mode != Mode.STATIONARY) return
+        if (runJob?.isActive != true || policy.mode == Mode.MOVING) return
         Log.i(TAG, "датчик значительного движения, проверка точным запросом")
         burst(MOTION_PROBE_MS, force = false)
     }
 
     /**
-     * Датчик значительного движения взводится только на стоянке. Он срабатывает один
+     * Датчик значительного движения взводится на стоянке и без сигнала: с ним поиск
+     * GPS начинается на выходе из здания, а не по будильнику. Он срабатывает один
      * раз, после срабатывания его взводит снова конец проверочного запроса или
-     * следующий переход в стоянку. Если датчика нет, начало движения заметит
-     * контрольная точка по будильнику, то есть с задержкой до 5 минут.
+     * следующая смена режима. Если датчика нет, начало движения заметит контрольная
+     * точка по будильнику, то есть с задержкой до 5 минут.
      */
     private fun updateMotionTrigger() {
         val sensor = motionSensor ?: return
         val sm = getSystemService(SensorManager::class.java)
-        val want = runJob?.isActive == true && policy.mode == Mode.STATIONARY
+        val want = runJob?.isActive == true && policy.mode != Mode.MOVING
         if (want && !motionArmed) {
             motionArmed = sm.requestTriggerSensor(motionListener, sensor)
         } else if (!want && motionArmed) {
@@ -790,6 +824,11 @@ class ShareService : Service() {
         private const val BURST_TIMEOUT_MS = 60_000L
         private const val BURST_LOCK_SLACK_MS = 5_000L
         private const val HEARTBEAT_BURST_MS = 30_000L
+        private const val NO_SIGNAL_AFTER_MS = 4 * 60_000L
+
+        // Длиннее контрольного запроса: после долгого перерыва GPS ищет спутники
+        // заново, и за 30 с первая точка может не успеть.
+        private const val NO_SIGNAL_BURST_MS = 60_000L
         private const val MOTION_PROBE_MS = 60_000L
 
         private const val RESEND_MAX_POINTS = 10 * Beacon.TRACK_MAX_POINTS

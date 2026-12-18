@@ -8,7 +8,13 @@ import kotlin.math.max
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-enum class Mode { MOVING, STATIONARY }
+enum class Mode {
+    MOVING,
+    STATIONARY,
+
+    /** Точных точек давно нет, например в здании. Сигнал ищут короткие запросы службы. */
+    NO_SIGNAL,
+}
 
 /**
  * Что просить у источника геолокации в текущем режиме. Пассивный запрос сам ничего
@@ -50,6 +56,11 @@ enum class Strategy {
  * Порог смещения увеличивается на погрешность точки: на стоянке источник выдаёт
  * точки по сети с погрешностью 30-100 м, и без этой поправки разброс таких точек
  * выглядел бы как движение.
+ *
+ * Без точных точек о движении судить не по чему, и в здании режим движения держал бы
+ * GPS включённым без конца: microG там либо молчит, либо присылает место вышки с
+ * погрешностью в километры. Поэтому о долгом отсутствии сигнала сообщает служба
+ * (onNoSignal), и до первой точной точки активного запроса нет, как на стоянке.
  */
 class MotionPolicy(
     private val strategy: Strategy = Strategy.ADAPTIVE,
@@ -86,6 +97,7 @@ class MotionPolicy(
 
     private var anchor: Fix? = null
     private var lastSent: Fix? = null
+    private var lastGoodTs = 0L
     private var forced = false
     private var forcedBest: Fix? = null
     private var forcedFirstTs = 0L
@@ -100,6 +112,20 @@ class MotionPolicy(
         else ->
             LocationRequestSpec(cfg.passiveIntervalMs, cfg.passiveIntervalMs, highAccuracy = false, passive = true)
     }
+
+    /**
+     * Источник долго не присылает точных точек (isGood). true, если режим сменился и
+     * запрос надо обновить. CONTINUOUS режима не меняет: это база для сравнения в
+     * замерах.
+     */
+    fun onNoSignal(): Boolean {
+        if (strategy == Strategy.CONTINUOUS || mode != Mode.MOVING) return false
+        mode = Mode.NO_SIGNAL
+        return true
+    }
+
+    /** По такой точке можно судить о движении. */
+    fun isGood(fix: Fix): Boolean = accuracyOf(fix) <= cfg.maxAccuracyM
 
     /** Ближайшая хорошая точка уйдёт без проверок: так отвечает команда "точку сейчас". */
     fun forceNext() {
@@ -127,6 +153,7 @@ class MotionPolicy(
             return Decision(send = true, modeChanged = false, sendFix = fix)
         }
         val modeChanged = updateMode(fix)
+        if (isGood(fix)) lastGoodTs = maxOf(lastGoodTs, fix.ts)
         if (forced) return onForcedFix(fix, modeChanged)
         val send = modeChanged || shouldSend(fix)
         if (send) lastSent = fix
@@ -138,9 +165,11 @@ class MotionPolicy(
         if (prev == null) forcedFirstTs = fix.ts
         val best = if (prev == null || accuracyOf(fix) < accuracyOf(prev)) fix else prev
         forcedBest = best
+        // Без сигнала грубая точка приходит раньше, чем GPS найдёт спутники. Окно она
+        // не заканчивает, а уходит в конце, если лучше ничего не нашлось.
         val settled = modeChanged ||
             accuracyOf(fix) <= cfg.forcedGoodAccuracyM ||
-            fix.ts - forcedFirstTs >= cfg.forcedSettleMs
+            (mode != Mode.NO_SIGNAL && fix.ts - forcedFirstTs >= cfg.forcedSettleMs)
         if (!settled) return Decision(send = false, modeChanged = false)
         val out = if (modeChanged) fix else best
         forced = false
@@ -157,11 +186,25 @@ class MotionPolicy(
     private fun updateMode(fix: Fix): Boolean {
         val acc = accuracyOf(fix)
         val a = anchor
+        val moved = a != null && distanceM(a.point, fix.point) > cfg.stillRadiusM + acc
+        if (mode == Mode.NO_SIGNAL) {
+            // На новый запрос microG отвечает последней известной точкой. Она не новее
+            // уже виденной и о сигнале не говорит.
+            if (!isGood(fix) || fix.ts <= lastGoodTs) return false
+            // Точка на прежнем месте значит, что телефон всё это время лежал, и
+            // режим движения зря включил бы GPS ещё на две минуты.
+            if (a != null && !moved && fix.ts - a.ts >= cfg.stillAfterMs) {
+                mode = Mode.STATIONARY
+            } else {
+                mode = Mode.MOVING
+                anchor = fix
+            }
+            return true
+        }
         if (a == null) {
             if (acc <= cfg.maxAccuracyM) anchor = fix
             return false
         }
-        val moved = distanceM(a.point, fix.point) > cfg.stillRadiusM + acc
         return when (mode) {
             Mode.MOVING -> {
                 if (moved && acc <= cfg.maxAccuracyM) {
@@ -184,10 +227,14 @@ class MotionPolicy(
                     false
                 }
             }
+
+            Mode.NO_SIGNAL -> false
         }
     }
 
     private fun shouldSend(fix: Fix): Boolean {
+        // Отправка закончила бы окно поиска, поэтому грубую точку отдаёт endForced.
+        if (mode == Mode.NO_SIGNAL) return false
         val last = lastSent ?: return true
         val acc = accuracyOf(fix)
         val lastAcc = accuracyOf(last)
@@ -205,6 +252,8 @@ class MotionPolicy(
             }
 
             Mode.STATIONARY -> silence >= cfg.stationaryHeartbeatMs
+
+            Mode.NO_SIGNAL -> false
         }
     }
 
