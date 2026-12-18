@@ -40,8 +40,10 @@ object Gpx {
 
     private fun coord(v: Double) = String.format(Locale.ROOT, "%.7f", v)
 
-    private fun escape(s: String) = s.replace(
-        "&",
-        "&amp;",
-    ).replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+    // Амперсанд первым: иначе он испортил бы уже подставленные &lt; и &quot;.
+    private fun escape(s: String) = s
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
 }

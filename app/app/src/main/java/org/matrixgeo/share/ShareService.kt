@@ -64,7 +64,6 @@ data class ShareStatus(
     val starting: Boolean = false,
     val mode: Mode? = null,
     val strategy: Strategy = Strategy.ADAPTIVE,
-    val source: String? = null,
     val lastFix: Fix? = null,
     val lastSentAt: Long? = null,
     val sentPoints: Int = 0,
@@ -72,7 +71,15 @@ data class ShareStatus(
     val lastError: String? = null,
     val expiresAt: Long? = null,
     val lastCommandAt: Long? = null,
-)
+) {
+    /** Режим опроса словом для уведомления и раздела Отладка. */
+    val modeName: String
+        get() = when (mode) {
+            Mode.MOVING -> "движение"
+            Mode.STATIONARY -> "стоянка"
+            null -> "запуск"
+        }
+}
 
 /**
  * Трансляция геолокации: foreground service с типом location. Держит запросы к
@@ -133,6 +140,10 @@ class ShareService : Service() {
     private var lastQueuedAt = 0L
     private var activeRec: ShareRecord? = null
 
+    // Срок проверяется на каждой точке, а продление ждёт сеть: без этой ссылки каждая
+    // точка за время ожидания ставила бы в очередь к control ещё одно продление.
+    private var renewJob: Job? = null
+
     // С какого времени от microG нет точек; null, пока точки идут.
     private var silentSince: Long? = null
 
@@ -178,7 +189,8 @@ class ShareService : Service() {
             ACTION_START -> {
                 val duration = intent.getLongExtra(EXTRA_DURATION, DEFAULT_DURATION_MS)
                 val strategy = Strategy.fromName(intent.getStringExtra(EXTRA_STRATEGY))
-                scope.launch { begin(duration, strategy) }
+                val endless = intent.getBooleanExtra(EXTRA_ENDLESS, false)
+                scope.launch { begin(duration, strategy, endless) }
             }
 
             ACTION_STOP -> scope.launch { end(sendStop = true) }
@@ -203,7 +215,7 @@ class ShareService : Service() {
         super.onDestroy()
     }
 
-    private suspend fun begin(durationMs: Long, strategy: Strategy) = control.withLock {
+    private suspend fun begin(durationMs: Long, strategy: Strategy, endless: Boolean) = control.withLock {
         if (runJob?.isActive == true) return@withLock
         _status.value = ShareStatus(starting = true, strategy = strategy)
         val problem = when {
@@ -218,9 +230,8 @@ class ShareService : Service() {
             return@withLock
         }
         try {
-            val (roomId, info) = app.matrix.startShare(durationMs)
-            val beaconId = checkNotNull(info.eventId) { "сервер не вернул id beacon_info" }
-            val rec = ShareRecord(roomId, beaconId, info.startTs, info.timeoutMs, strategy)
+            val sent = app.matrix.startShare(durationMs, endless)
+            val rec = ShareRecord(sent.roomId, sent.eventId, sent.startTs, durationMs, strategy, endless)
             app.shareStore.save(rec)
             app.db.dropOutboxExcept(rec.roomId, rec.beaconId)
             run(rec)
@@ -246,7 +257,7 @@ class ShareService : Service() {
             shutdown()
             return@withLock
         }
-        if (System.currentTimeMillis() >= rec.expiresAt) {
+        if (!rec.endless && System.currentTimeMillis() >= rec.expiresAt) {
             finish(rec, sendStop = true)
             return@withLock
         }
@@ -254,15 +265,21 @@ class ShareService : Service() {
         run(rec)
     }
 
-    private suspend fun end(sendStop: Boolean) = control.withLock {
-        runJob?.cancelAndJoin()
-        runJob = null
-        val rec = app.shareStore.load()
-        if (rec == null) {
-            shutdown()
-            return@withLock
+    private suspend fun end(sendStop: Boolean) {
+        // Продление держит замок, пока ждёт сервер, и без отмены остановка ждала бы
+        // вместе с ним. Если новый beacon_info успел уйти, а запись осталась прежней,
+        // live=false его всё равно заменит: ключ состояния у отправителя один.
+        renewJob?.cancel()
+        control.withLock {
+            runJob?.cancelAndJoin()
+            runJob = null
+            val rec = app.shareStore.load()
+            if (rec == null) {
+                shutdown()
+                return@withLock
+            }
+            finish(rec, sendStop)
         }
-        finish(rec, sendStop)
     }
 
     private suspend fun finish(rec: ShareRecord, sendStop: Boolean) {
@@ -304,12 +321,12 @@ class ShareService : Service() {
             active = true,
             mode = policy.mode,
             strategy = rec.strategy,
-            expiresAt = rec.expiresAt,
+            expiresAt = rec.expiresAt.takeUnless { rec.endless },
             queued = app.db.outboxCount(),
         )
         watchNetwork()
         runJob = scope.launch {
-            launch { locationLoop(rec) }
+            launch { locationLoop() }
             launch { outboxLoop() }
             launch { commandLoop() }
             scheduleHeartbeat()
@@ -317,8 +334,13 @@ class ShareService : Service() {
                 app.push.registered.collect { registered -> app.matrix.holdSync(SYNC_HOLDER, !registered) }
             }
             launch {
-                delay(rec.expiresAt - System.currentTimeMillis())
-                requestEnd()
+                while (true) {
+                    val r = activeRec ?: break
+                    delay((if (r.endless) r.renewAt else r.expiresAt) - System.currentTimeMillis())
+                    if (!checkTerm(System.currentTimeMillis())) break
+                    // Удачное продление сдвинет renewAt, неудачное повторится.
+                    delay(RENEW_RETRY_MS)
+                }
             }
             trigger.trySend(Unit)
         }
@@ -332,6 +354,44 @@ class ShareService : Service() {
     }
 
     /**
+     * Срок трансляции: обычная по сроку заканчивается, бессрочная продлевается.
+     * Проверка идёт от точки, будильника и таймера в корутине. false, если
+     * трансляция заканчивается.
+     */
+    private fun checkTerm(now: Long): Boolean {
+        val rec = activeRec ?: return false
+        if (rec.endless) {
+            if (now >= rec.renewAt && renewJob?.isActive != true) renewJob = scope.launch { renew(rec) }
+            return true
+        }
+        if (now < rec.expiresAt) return true
+        requestEnd()
+        return false
+    }
+
+    /**
+     * Новый отрезок бессрочной трансляции. Без сети продление повторяется со
+     * следующей проверкой срока, а точки тем временем копятся в очереди со ссылкой
+     * на прежний beacon_info. Если отрезок успел кончиться, наблюдатель до
+     * продления видит трансляцию законченной.
+     */
+    private suspend fun renew(rec: ShareRecord) = control.withLock {
+        // Пока ждали замок, трансляцию могли остановить или продлить другим вызовом.
+        if (runJob?.isActive != true || activeRec != rec) return@withLock
+        try {
+            val sent = app.matrix.renewShare(rec.roomId, rec.timeoutMs)
+            val next = rec.copy(beaconId = sent.eventId, startTs = sent.startTs, previousBeaconId = rec.beaconId)
+            app.shareStore.save(next)
+            activeRec = next
+            Log.i(TAG, "трансляция продлена до ${Fmt.time(next.expiresAt)}")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "трансляция не продлена", e)
+        }
+    }
+
+    /**
      * Источник только microG: его требует задание, а тихий переход на системный
      * LocationManager скрыл бы, что microG нет или он не работает. При отказе
      * пакет ищется заново (его могли удалить или поставить другой) и запрос
@@ -339,23 +399,22 @@ class ShareService : Service() {
      * удаление, установка и обновление пакетов microG перезапускают запрос
      * сразу, не дожидаясь сторожа.
      */
-    private suspend fun locationLoop(rec: ShareRecord) {
+    private suspend fun locationLoop() {
         combine(spec.filterNotNull(), microgChanges) { s, _ -> s }.collectLatest { s ->
-            while (!collectFromMicrog(rec, s)) delay(SOURCE_RETRY_MS)
+            while (!collectFromMicrog(s)) delay(SOURCE_RETRY_MS)
         }
     }
 
     /** false, если microG нет или он отказал: причина уже записана в статус. */
-    private suspend fun collectFromMicrog(rec: ShareRecord, s: LocationRequestSpec): Boolean {
+    private suspend fun collectFromMicrog(s: LocationRequestSpec): Boolean {
         val target = MicrogLocationSource.pinTarget(this)
         if (target == null) {
             Log.w(TAG, "$NO_MICROG: нужен системный microG, org.microg.gms или app.revanced.android.gms")
             markSilent()
-            _status.update { it.copy(source = null, lastError = NO_MICROG) }
+            _status.update { it.copy(lastError = NO_MICROG) }
             return false
         }
         val src = MicrogLocationSource(this, target)
-        _status.update { it.copy(source = src.name) }
         try {
             collectWithWatchdog(src, s) { loc, first ->
                 if (first) {
@@ -366,7 +425,7 @@ class ShareService : Service() {
                     silentSince = null
                     _status.update { it.copy(lastError = null) }
                 }
-                onLocation(rec, loc)
+                onLocation(loc)
             }
             return true
         } catch (e: CancellationException) {
@@ -418,17 +477,15 @@ class ShareService : Service() {
         watchdog?.cancel()
     }
 
-    private fun onLocation(rec: ShareRecord, loc: Location) {
+    private fun onLocation(loc: Location) {
         val now = System.currentTimeMillis()
         val fix = Fix(
             GeoPoint(loc.latitude, loc.longitude, if (loc.hasAccuracy()) loc.accuracy.toDouble() else null),
             if (loc.time > 0) loc.time else now,
             batteryLevel(),
         )
-        if (now >= rec.expiresAt) {
-            requestEnd()
-            return
-        }
+        if (!checkTerm(now)) return
+        val rec = activeRec ?: return
         val decision = policy.onFix(fix)
         if (decision.modeChanged || (decision.send && burstJob?.isActive == true)) {
             burstJob?.cancel()
@@ -468,7 +525,7 @@ class ShareService : Service() {
     private fun burst(windowMs: Long, force: Boolean) {
         if (force) policy.forceNext()
         val seq = ++burstSeq
-        burstLock.acquire(windowMs + 5_000)
+        burstLock.acquire(windowMs + BURST_LOCK_SLACK_MS)
         spec.value = BURST
         burstJob?.cancel()
         burstJob = scope.launch {
@@ -507,16 +564,13 @@ class ShareService : Service() {
             return
         }
         val now = System.currentTimeMillis()
-        if (now >= rec.expiresAt) {
-            end(sendStop = true)
-            return
-        }
+        if (!checkTerm(now)) return
         scheduleHeartbeat()
         // Отсчёт от постановки точки в очередь, а не от удачной отправки: без сети
         // точки копятся с правильным временем, и лишний GPS им не нужен. Запас на
         // окно запроса нужен, иначе будильник, пришедший чуть раньше пяти минут от
         // прошлой контрольной точки, пропустил бы её и интервал вырос бы до десяти.
-        if (now - lastQueuedAt >= HEARTBEAT_MS - HEARTBEAT_BURST_MS && burstJob?.isActive != true) {
+        if (now - lastQueuedAt >= policy.heartbeatMs - HEARTBEAT_BURST_MS && burstJob?.isActive != true) {
             Log.i(TAG, "давно не было точки, короткий точный запрос")
             burst(HEARTBEAT_BURST_MS, force = true)
         }
@@ -555,7 +609,7 @@ class ShareService : Service() {
 
     private fun heartbeatIntent(): PendingIntent = PendingIntent.getForegroundService(
         this,
-        2,
+        HEARTBEAT_REQUEST,
         Intent(this, ShareService::class.java).setAction(ACTION_HEARTBEAT),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
@@ -565,7 +619,7 @@ class ShareService : Service() {
         // отдельного разрешения начиная с Android 12.
         getSystemService(AlarmManager::class.java).setAndAllowWhileIdle(
             AlarmManager.ELAPSED_REALTIME_WAKEUP,
-            SystemClock.elapsedRealtime() + HEARTBEAT_MS,
+            SystemClock.elapsedRealtime() + policy.heartbeatMs,
             heartbeatIntent(),
         )
     }
@@ -589,7 +643,7 @@ class ShareService : Service() {
 
     private suspend fun resendTrack(since: Long) {
         val rec = app.shareStore.load() ?: return
-        val fixes = app.db.sentSince(rec.beaconId, since, RESEND_MAX_POINTS)
+        val fixes = app.db.sentSince(listOfNotNull(rec.beaconId, rec.previousBeaconId), since, RESEND_MAX_POINTS)
         if (fixes.isEmpty()) return
         try {
             app.matrix.sendTrack(rec.roomId, rec.beaconId, fixes)
@@ -651,7 +705,6 @@ class ShareService : Service() {
                     throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "отправка ${group.size} точек не удалась", e)
-                    app.db.markAttempt(ids)
                     _status.update { it.copy(lastError = "Точки не отправлены", queued = app.db.outboxCount()) }
                     return false
                 }
@@ -717,14 +770,17 @@ class ShareService : Service() {
         private const val PROBLEM_CHANNEL = "share_problem"
         private const val NOTIFICATION_ID = 1
         private const val PROBLEM_NOTIFICATION_ID = 2
+        private const val STOP_REQUEST = 1
+        private const val HEARTBEAT_REQUEST = 2
         private const val ACTION_START = "org.matrixgeo.share.START"
         private const val ACTION_STOP = "org.matrixgeo.share.STOP"
         private const val ACTION_RESUME = "org.matrixgeo.share.RESUME"
         private const val ACTION_HEARTBEAT = "org.matrixgeo.share.HEARTBEAT"
         private const val EXTRA_DURATION = "duration"
         private const val EXTRA_STRATEGY = "strategy"
+        private const val EXTRA_ENDLESS = "endless"
         private const val SYNC_HOLDER = "share"
-        const val DEFAULT_DURATION_MS = 60 * 60_000L
+        private const val DEFAULT_DURATION_MS = 60 * 60_000L
         private const val SYNC_REFRESH_MS = 10 * 60_000L
         private const val MIN_BACKOFF_MS = 2_000L
         private const val MAX_BACKOFF_MS = 5 * 60_000L
@@ -732,12 +788,13 @@ class ShareService : Service() {
         private const val NO_MICROG = "microG не найден"
         private const val SILENCE_TIMEOUT_MS = 120_000L
         private const val BURST_TIMEOUT_MS = 60_000L
-        private const val HEARTBEAT_MS = 5 * 60_000L
+        private const val BURST_LOCK_SLACK_MS = 5_000L
         private const val HEARTBEAT_BURST_MS = 30_000L
         private const val MOTION_PROBE_MS = 60_000L
 
         private const val RESEND_MAX_POINTS = 10 * Beacon.TRACK_MAX_POINTS
         private const val FINAL_FLUSH_MS = 15_000L
+        private const val RENEW_RETRY_MS = 60_000L
         private const val WAKELOCK_MS = 60_000L
         private const val COMMAND_MAX_AGE_MS = 5 * 60_000L
         private val BURST = LocationRequestSpec(intervalMs = 1_000, minIntervalMs = 0, highAccuracy = true)
@@ -745,13 +802,15 @@ class ShareService : Service() {
         private val _status = MutableStateFlow(ShareStatus())
         val status: StateFlow<ShareStatus> = _status.asStateFlow()
 
-        fun start(context: Context, durationMs: Long, strategy: Strategy) {
+        /** С endless durationMs это длина отрезка, после которого трансляция продлевается. */
+        fun start(context: Context, durationMs: Long, strategy: Strategy, endless: Boolean = false) {
             ContextCompat.startForegroundService(
                 context,
                 Intent(context, ShareService::class.java)
                     .setAction(ACTION_START)
                     .putExtra(EXTRA_DURATION, durationMs)
-                    .putExtra(EXTRA_STRATEGY, strategy.name),
+                    .putExtra(EXTRA_STRATEGY, strategy.name)
+                    .putExtra(EXTRA_ENDLESS, endless),
             )
         }
 
@@ -769,7 +828,7 @@ class ShareService : Service() {
             )
         }
 
-        fun createChannel(context: Context) {
+        private fun createChannel(context: Context) {
             val nm = context.getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(
                 NotificationChannel(CHANNEL, "Трансляция геолокации", NotificationManager.IMPORTANCE_LOW),
@@ -780,26 +839,15 @@ class ShareService : Service() {
         }
 
         private fun buildNotification(context: Context, s: ShareStatus): Notification {
-            val open = PendingIntent.getActivity(
-                context,
-                0,
-                Intent(context, MainActivity::class.java),
-                PendingIntent.FLAG_IMMUTABLE,
-            )
             val stop = PendingIntent.getService(
                 context,
-                1,
+                STOP_REQUEST,
                 Intent(context, ShareService::class.java).setAction(ACTION_STOP),
                 PendingIntent.FLAG_IMMUTABLE,
             )
-            val mode = when (s.mode) {
-                Mode.MOVING -> "движение"
-                Mode.STATIONARY -> "стоянка"
-                null -> "запуск"
-            }
             val sent = s.lastSentAt?.let { "отправлено ${Fmt.time(it)}" } ?: "точек ещё нет"
             val text = buildString {
-                append("Режим: $mode, $sent")
+                append("Режим: ${s.modeName}, $sent")
                 if (s.queued > 0) append(", в очереди ${s.queued}")
                 s.lastError?.let { append("\n$it") }
             }
@@ -810,7 +858,7 @@ class ShareService : Service() {
                 .setStyle(NotificationCompat.BigTextStyle().bigText(text))
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
-                .setContentIntent(open)
+                .setContentIntent(MainActivity.pendingOpen(context))
                 .addAction(0, "Остановить", stop)
                 .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
                 .build()
@@ -818,18 +866,12 @@ class ShareService : Service() {
 
         private fun notifyProblem(context: Context, text: String) {
             createChannel(context)
-            val open = PendingIntent.getActivity(
-                context,
-                0,
-                Intent(context, MainActivity::class.java),
-                PendingIntent.FLAG_IMMUTABLE,
-            )
             val n = NotificationCompat.Builder(context, PROBLEM_CHANNEL)
                 .setSmallIcon(R.drawable.ic_share)
                 .setContentTitle("Трансляция геолокации")
                 .setContentText(text)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-                .setContentIntent(open)
+                .setContentIntent(MainActivity.pendingOpen(context))
                 .setAutoCancel(true)
                 .build()
             context.getSystemService(NotificationManager::class.java).notify(PROBLEM_NOTIFICATION_ID, n)

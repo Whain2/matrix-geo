@@ -10,7 +10,7 @@ import org.matrixgeo.matrix.PairingMac.Side
 
 class PairingTest {
     private val secret = ByteArray(PairingCode.SECRET_BYTES) { it.toByte() }
-    private val code = PairingCode("http://localhost:8008", "@observer:matrix-geo.local", Role.OBSERVER, secret)
+    private val code = PairingCode("https://matrix.example.org", "@observer:example.org", Role.OBSERVER, secret)
     private val sas = "Dog Cat Lion Horse Unicorn Pig Elephant"
 
     @Test
@@ -36,7 +36,7 @@ class PairingTest {
         assertNull(PairingCode.parse(good.replace("%40observer", "observer")))
         assertNull(PairingCode.parse(good.substringBefore("&s=")))
         assertNull(PairingCode.parse(good.substringBefore("&s=") + "&s=AAAA"))
-        assertNull(PairingCode.parse(good.replace("http%3A%2F%2F", "file%3A%2F%2F")))
+        assertNull(PairingCode.parse(good.replace("https%3A%2F%2F", "file%3A%2F%2F")))
         assertNull(PairingCode.parse("не ссылка"))
     }
 
@@ -69,30 +69,30 @@ class PairingTest {
 
     @Test
     fun macDiffersBetweenSides() {
-        val shower = PairingMac.compute(secret, Side.SHOWER, code.userId, "@phone:matrix-geo.local", sas)
-        val scanner = PairingMac.compute(secret, Side.SCANNER, code.userId, "@phone:matrix-geo.local", sas)
+        val shower = PairingMac.compute(secret, Side.SHOWER, code.userId, "@phone:example.org", sas)
+        val scanner = PairingMac.compute(secret, Side.SCANNER, code.userId, "@phone:example.org", sas)
         assertNotEquals(shower, scanner)
     }
 
     @Test
     fun macDependsOnEmojisUsersAndSecret() {
-        val base = PairingMac.compute(secret, Side.SCANNER, code.userId, "@phone:matrix-geo.local", sas)
+        val base = PairingMac.compute(secret, Side.SCANNER, code.userId, "@phone:example.org", sas)
         assertEquals(
             base,
-            PairingMac.compute(secret.copyOf(), Side.SCANNER, code.userId, "@phone:matrix-geo.local", sas),
+            PairingMac.compute(secret.copyOf(), Side.SCANNER, code.userId, "@phone:example.org", sas),
         )
         assertNotEquals(
             base,
-            PairingMac.compute(secret, Side.SCANNER, code.userId, "@phone:matrix-geo.local", "$sas Pig"),
+            PairingMac.compute(secret, Side.SCANNER, code.userId, "@phone:example.org", "$sas Pig"),
         )
-        assertNotEquals(base, PairingMac.compute(secret, Side.SCANNER, code.userId, "@evil:matrix-geo.local", sas))
+        assertNotEquals(base, PairingMac.compute(secret, Side.SCANNER, code.userId, "@evil:example.org", sas))
         val other = secret.copyOf().also { it[0] = 99 }
-        assertNotEquals(base, PairingMac.compute(other, Side.SCANNER, code.userId, "@phone:matrix-geo.local", sas))
+        assertNotEquals(base, PairingMac.compute(other, Side.SCANNER, code.userId, "@phone:example.org", sas))
     }
 
     @Test
     fun matchesComparesWholeMac() {
-        val mac = PairingMac.compute(secret, Side.SHOWER, code.userId, "@phone:matrix-geo.local", sas)
+        val mac = PairingMac.compute(secret, Side.SHOWER, code.userId, "@phone:example.org", sas)
         assertTrue(PairingMac.matches(mac, mac))
         assertFalse(PairingMac.matches(mac, mac.dropLast(1)))
         assertFalse(PairingMac.matches(mac, ""))

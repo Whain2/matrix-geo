@@ -41,16 +41,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.matrixgeo.matrix.Role
 
-/** Значения по умолчанию для стенда из каталога server/: телефон видит его через adb reverse. */
-private object StandDefaults {
-    const val HOMESERVER = "http://localhost:8008"
-    const val SERVER_NAME = "matrix-geo.local"
-
-    fun peerFor(role: Role) = when (role) {
-        Role.SENDER -> "@observer:$SERVER_NAME"
-        Role.OBSERVER -> "@phone:$SERVER_NAME"
-    }
-}
+// Публичный сервер, на котором приложение проверено. Его адрес вписан в поле,
+// собеседника задаёт код связывания или пользователь.
+private const val DEFAULT_HOMESERVER = "matrix.org"
 
 /**
  * Форма входа. Во время входа она остаётся на экране с неактивной кнопкой: при
@@ -58,15 +51,16 @@ private object StandDefaults {
  */
 @Composable
 fun LoginScreen(vm: MainViewModel, error: String?, busy: Boolean) {
-    var homeserver by rememberSaveable { mutableStateOf(StandDefaults.HOMESERVER) }
+    var homeserver by rememberSaveable { mutableStateOf(DEFAULT_HOMESERVER) }
     var user by rememberSaveable { mutableStateOf("") }
     // Пароль и ключ восстановления не попадают в сохранённое состояние activity:
     // оно передаётся системному процессу. После поворота экрана их вводят снова.
     val password = remember { TextFieldState() }
     val recoveryKey = remember { TextFieldState() }
     var role by rememberSaveable { mutableStateOf(Role.SENDER) }
-    var peer by rememberSaveable { mutableStateOf(StandDefaults.peerFor(Role.SENDER)) }
-    var editPeer by rememberSaveable { mutableStateOf(false) }
+    var peer by rememberSaveable { mutableStateOf("") }
+    // Поля открыты, пока собеседника не задал код связывания.
+    var editPeer by rememberSaveable { mutableStateOf(true) }
     val code by vm.session.verification.incomingCode.collectAsStateWithLifecycle()
     val approvalUrl by vm.session.resetApproval.collectAsStateWithLifecycle()
 
@@ -94,10 +88,7 @@ fun LoginScreen(vm: MainViewModel, error: String?, busy: Boolean) {
             Role.entries.forEachIndexed { i, r ->
                 SegmentedButton(
                     selected = role == r,
-                    onClick = {
-                        role = r
-                        if (code == null) peer = StandDefaults.peerFor(r)
-                    },
+                    onClick = { role = r },
                     enabled = !busy,
                     shape = SegmentedButtonDefaults.itemShape(index = i, count = Role.entries.size),
                 ) { Text(roleName(r)) }
@@ -197,7 +188,7 @@ private fun PeerSummary(peer: String, homeserver: String, enabled: Boolean, onEd
     }
 }
 
-fun roleName(r: Role) = when (r) {
+private fun roleName(r: Role) = when (r) {
     Role.SENDER -> "Отправитель"
     Role.OBSERVER -> "Наблюдатель"
 }

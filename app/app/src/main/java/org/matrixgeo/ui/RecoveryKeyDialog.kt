@@ -37,7 +37,9 @@ fun RecoveryKeyDialog(vm: MainViewModel) {
             }
         },
         dismissButton = {
-            TextButton(onClick = { copySecret(context, "ключ восстановления", k) }) { Text("Скопировать") }
+            TextButton(onClick = { copyText(context, "ключ восстановления", k, sensitive = true) }) {
+                Text("Копировать")
+            }
         },
         confirmButton = { TextButton(onClick = vm.session::recoveryKeySaved) { Text("Готово") } },
     )

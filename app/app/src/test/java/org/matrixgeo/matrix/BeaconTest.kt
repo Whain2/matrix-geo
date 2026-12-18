@@ -59,6 +59,15 @@ class BeaconTest {
     }
 
     @Test
+    fun endlessFlagRoundTripsAndIsAbsentByDefault() {
+        val endless = Beacon.infoContent(true, 1_000, 60_000, "x", endless = true)
+        assertTrue(Beacon.parseInfo("\$e", "@a:b", endless.toString())!!.endless)
+        val plain = Beacon.infoContent(true, 1_000, 60_000, "x")
+        assertFalse(plain.has(Beacon.ENDLESS_KEY))
+        assertFalse(Beacon.parseInfo("\$e", "@a:b", plain.toString())!!.endless)
+    }
+
+    @Test
     fun silenceCountsFromLastPointOrFromStart() {
         val info = Beacon.parseInfo("\$e", "@a:b", Beacon.infoContent(true, 1_000, 60_000, "x").toString())!!
         assertEquals(9_000L, info.silenceMs(latestTs = null, now = 10_000))
@@ -81,6 +90,21 @@ class BeaconTest {
         val cmd = Beacon.parseCommand(Beacon.commandContent(Beacon.CMD_LOCATE_NOW, "r1").toString())!!
         assertEquals(Beacon.CMD_LOCATE_NOW, cmd.action)
         assertEquals("r1", cmd.requestId)
+    }
+
+    @Test
+    fun locationMessageTakesMsc3488UriOrFallsBackToGeoUri() {
+        val ts = "\"org.matrix.msc3488.ts\":1734000000000"
+        val msc3488 = Beacon.parseLocationMessage(
+            "{\"msgtype\":\"m.location\",\"geo_uri\":\"geo:1,2\"," +
+                "\"org.matrix.msc3488.location\":{\"uri\":\"geo:55.75,37.61;u=12\"},$ts}",
+        )!!
+        assertNull(msc3488.beaconInfoId)
+        assertEquals(GeoPoint(55.75, 37.61, 12.0), msc3488.fixes.single().point)
+        val plain = Beacon.parseLocationMessage("{\"msgtype\":\"m.location\",\"geo_uri\":\"geo:55.75,37.61\",$ts}")!!
+        assertEquals(1_734_000_000_000, plain.fixes.single().ts)
+        assertEquals(GeoPoint(55.75, 37.61, null), plain.fixes.single().point)
+        assertNull(Beacon.parseLocationMessage("{\"msgtype\":\"m.text\",\"geo_uri\":\"geo:55.75,37.61\",$ts}"))
     }
 
     @Test

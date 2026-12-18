@@ -23,6 +23,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     // Список ABI через запятую: ./gradlew assembleDebug -Pabi=arm64-v8a,x86_64.

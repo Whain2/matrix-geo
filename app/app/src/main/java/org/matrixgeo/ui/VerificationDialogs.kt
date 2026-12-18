@@ -114,7 +114,9 @@ private fun ShowCodeDialog(s: Step.ShowingCode, onClose: () -> Unit) {
                 Text("Действует до ${Fmt.clock(s.until)}", style = MaterialTheme.typography.bodySmall)
                 // Код текстом для собеседника, который не рядом: его вставляют в
                 // "Ввести код" на втором телефоне.
-                TextButton(onClick = { copySecret(context, "код связывания", s.uri) }) { Text("Копировать") }
+                TextButton(onClick = { copyText(context, "код связывания", s.uri, sensitive = true) }) {
+                    Text("Копировать")
+                }
             }
         },
         confirmButton = { TextButton(onClick = onClose) { Text("Закрыть") } },

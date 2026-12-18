@@ -13,17 +13,18 @@ import android.util.Log
  */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_BOOT_COMPLETED &&
-            intent.action != Intent.ACTION_MY_PACKAGE_REPLACED
-        ) {
-            return
-        }
+        if (intent.action !in RESUME_ACTIONS) return
         if (ShareStore(context).load() == null) return
-        Log.i("BootReceiver", "продолжение трансляции после ${intent.action}")
+        Log.i(TAG, "продолжение трансляции после ${intent.action}")
         try {
             ShareService.resume(context)
         } catch (e: Exception) {
-            Log.e("BootReceiver", "служба не запустилась", e)
+            Log.e(TAG, "служба не запустилась", e)
         }
+    }
+
+    private companion object {
+        const val TAG = "BootReceiver"
+        val RESUME_ACTIONS = setOf(Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED)
     }
 }

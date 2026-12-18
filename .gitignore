@@ -1,0 +1,7 @@
+# Среда разработки и ключи подписи.
+.idea/
+*.iml
+*.jks
+*.keystore
+.env
+__pycache__/

@@ -1,5 +1,7 @@
 package org.matrixgeo.ui
 
+import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.util.Log
@@ -63,6 +65,16 @@ class MainActivity : ComponentActivity() {
             return
         }
         vm.session.verification.offerCode(code)
+    }
+
+    companion object {
+        /** Открывает приложение по нажатию на уведомление. */
+        fun pendingOpen(context: Context): PendingIntent = PendingIntent.getActivity(
+            context,
+            0,
+            Intent(context, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
     }
 }
 

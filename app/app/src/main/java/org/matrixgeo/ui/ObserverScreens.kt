@@ -49,10 +49,10 @@ import org.matrixgeo.Fmt
 import org.matrixgeo.R
 import org.matrixgeo.data.TrackPoint
 import org.matrixgeo.matrix.Beacon
+import org.matrixgeo.matrix.GeoUri
 import org.matrixgeo.observer.ObserverController
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
-import java.util.Locale
 
 /** Карта на весь экран и карточка последней точки поверх неё. */
 @Composable
@@ -180,7 +180,7 @@ private fun LastPointCard(
             LocateButton(vm, live = beacon?.isLiveAt(now) == true)
             Spacer(Modifier.weight(1f))
             if (last != null) {
-                IconButton(onClick = { openGeo(context, last, vm) }) {
+                IconButton(onClick = { if (!openGeo(context, last)) vm.notice("Нет приложения карт") }) {
                     Icon(painterResource(R.drawable.ms_open_in_new), contentDescription = "Открыть в другом приложении")
                 }
             }
@@ -264,9 +264,9 @@ fun HistoryScreen(vm: MainViewModel, padding: PaddingValues) {
             items(dayTrack.asReversed(), key = { it.key }) { p ->
                 ListItem(
                     supportingContent = {
-                        Text(Fmt.coords(p.fix.point.lat, p.fix.point.lon) + accuracy(p.fix.point.accuracyM))
+                        Text(pointCoords(p))
                     },
-                    trailingContent = { p.fix.battery?.let { Text("$it${Fmt.NBSP}%") } },
+                    trailingContent = { p.fix.battery?.let { Text(Fmt.battery(it)) } },
                 ) { Text(Fmt.time(p.fix.ts)) }
             }
         }
@@ -288,12 +288,14 @@ private fun EmptyHistory(vm: MainViewModel) {
     }
 }
 
-private fun openGeo(context: Context, p: TrackPoint, vm: MainViewModel) {
-    val c = String.format(Locale.ROOT, "%.6f,%.6f", p.fix.point.lat, p.fix.point.lon)
-    try {
+/** Точка в приложении карт; false, если такого приложения нет. */
+private fun openGeo(context: Context, p: TrackPoint): Boolean {
+    val c = GeoUri.coords(p.fix.point)
+    return try {
         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("geo:$c?q=$c")))
+        true
     } catch (e: ActivityNotFoundException) {
-        vm.notice("Нет приложения карт")
+        false
     }
 }
 
@@ -309,6 +311,7 @@ private fun dayLabel(day: String): String {
 
 private fun beaconText(b: Beacon.Info?, now: Long): String = when {
     b == null -> "Трансляций ещё не было"
+    b.isLiveAt(now) && b.endless -> "Трансляция без срока"
     b.isLiveAt(now) -> "Трансляция до ${Fmt.clock(b.expiresAt, now)}"
     b.live -> "Трансляция закончилась в ${Fmt.clock(b.expiresAt, now)}"
     else -> "Трансляция остановлена"
@@ -316,8 +319,13 @@ private fun beaconText(b: Beacon.Info?, now: Long): String = when {
 
 private fun pointDetails(p: TrackPoint): String = listOfNotNull(
     Fmt.clock(p.fix.ts),
-    p.fix.point.accuracyM?.let { "±${it.toInt()}${Fmt.NBSP}м" },
-    p.fix.battery?.let { "заряд $it${Fmt.NBSP}%" },
+    p.fix.point.accuracyM?.let(Fmt::accuracy),
+    p.fix.battery?.let { "заряд ${Fmt.battery(it)}" },
+).joinToString(", ")
+
+private fun pointCoords(p: TrackPoint): String = listOfNotNull(
+    Fmt.coords(p.fix.point.lat, p.fix.point.lon),
+    p.fix.point.accuracyM?.let(Fmt::accuracy),
 ).joinToString(", ")
 
 /**
@@ -326,11 +334,13 @@ private fun pointDetails(p: TrackPoint): String = listOfNotNull(
  * которую SDK при получении не связал с проверенным устройством: с нового
  * устройства собеседника или полученная до сверки.
  */
-private fun trustProblem(p: TrackPoint, peerVerified: Boolean?): Pair<String, Boolean>? = when {
-    !p.encrypted -> "Точка пришла без шифрования" to true
-    !p.verified && peerVerified != false -> "Точка с непроверенного устройства" to false
+private fun trustProblem(p: TrackPoint, peerVerified: Boolean?): TrustProblem? = when {
+    !p.encrypted -> TrustProblem("Точка пришла без шифрования", isError = true)
+    !p.verified && peerVerified != false -> TrustProblem("Точка с непроверенного устройства", isError = false)
     else -> null
 }
+
+private data class TrustProblem(val text: String, val isError: Boolean)
 
 private fun mapDescription(last: TrackPoint?): String =
     last?.let { "Карта, последняя точка в ${Fmt.clock(it.fix.ts)}" } ?: "Карта, точек нет"

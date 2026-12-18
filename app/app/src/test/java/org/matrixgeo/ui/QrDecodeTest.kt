@@ -13,8 +13,8 @@ import kotlin.random.Random
 
 class QrDecodeTest {
     private val code = PairingCode(
-        homeserver = "http://localhost:8008",
-        userId = "@observer:matrix-geo.local",
+        homeserver = "https://matrix.example.org",
+        userId = "@observer:example.org",
         role = Role.OBSERVER,
         secret = ByteArray(PairingCode.SECRET_BYTES) { it.toByte() },
     )

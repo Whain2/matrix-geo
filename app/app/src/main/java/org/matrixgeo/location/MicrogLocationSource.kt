@@ -21,19 +21,6 @@ import org.matrixgeo.share.LocationRequestSpec
 import java.security.MessageDigest
 
 /**
- * Поток определений местоположения. Сбор потока включает обновления, отмена сбора
- * выключает их. Ошибка подключения к источнику закрывает поток исключением, и
- * вызывающий подключается заново.
- *
- * Разрешение на геолокацию проверяет вызывающий до сбора потока.
- */
-interface LocationSource {
-    val name: String
-
-    fun updates(spec: LocationRequestSpec): Flow<Location>
-}
-
-/**
  * Fused-провайдер microG через его клиентскую библиотеку. На прошивке с microG
  * запросы обслуживает microG (спутники плюс собственная сетевая геолокация), на
  * телефоне с сервисами Google та же библиотека подключается к ним. На некоторых
@@ -43,11 +30,18 @@ interface LocationSource {
  * заменена своей (org.microg.gms.common.MultiConnectionKeeper). Какой пакет
  * обслуживает запросы, решает [pinTarget].
  */
-class MicrogLocationSource(private val context: Context, private val target: String) : LocationSource {
-    override val name = "microG ($target)"
+class MicrogLocationSource(private val context: Context, private val target: String) {
+    val name = "microG ($target)"
 
+    /**
+     * Поток определений местоположения. Сбор потока включает обновления, отмена сбора
+     * выключает их. Ошибка подключения к сервису закрывает поток исключением, и
+     * вызывающий подключается заново.
+     *
+     * Разрешение на геолокацию проверяет вызывающий до сбора потока.
+     */
     @SuppressLint("MissingPermission")
-    override fun updates(spec: LocationRequestSpec): Flow<Location> = callbackFlow {
+    fun updates(spec: LocationRequestSpec): Flow<Location> = callbackFlow {
         val client = LocationServices.getFusedLocationProviderClient(context)
         val priority = when {
             spec.passive -> Priority.PRIORITY_PASSIVE

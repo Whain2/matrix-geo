@@ -15,7 +15,7 @@ import org.matrixgeo.share.LocationRequestSpec
 
 /**
  * Точка через клиентскую библиотеку microG от того пакета сервисов, который стоит
- * на устройстве. На эмуляторе координаты в это время подаёт emulator/play-gpx.py.
+ * на устройстве. В эмуляторе координаты подаются командой `adb emu geo fix`.
  * Тест ставится и запускается без gradle connectedAndroidTest: тот после прогона
  * удаляет приложение вместе с входом в Matrix.
  *
@@ -35,7 +35,7 @@ class MicrogSourceTest {
             context.packageName,
             Manifest.permission.ACCESS_FINE_LOCATION,
         )
-        val target = MicrogLocationSource.findTarget(context)
+        val target = MicrogLocationSource.pinTarget(context)
         assertNotNull("сервисы microG не найдены", target)
         InstrumentationRegistry.getArguments().getString("expectTarget")?.let { assertEquals(it, target) }
 

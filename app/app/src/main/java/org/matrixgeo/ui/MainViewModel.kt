@@ -170,9 +170,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun startShare(durationMs: Long, strategy: Strategy) {
+    fun startShare(durationMs: Long, strategy: Strategy, endless: Boolean) {
         _notice.value = null
-        ShareService.start(getApplication(), durationMs, strategy)
+        ShareService.start(getApplication(), durationMs, strategy, endless)
     }
 
     fun stopShare() = ShareService.stop(getApplication())

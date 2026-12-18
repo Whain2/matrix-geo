@@ -1,5 +1,6 @@
 package org.matrixgeo.observer
 
+import android.Manifest
 import android.app.AlarmManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,7 +9,6 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -19,13 +19,11 @@ import org.matrixgeo.Fmt
 import org.matrixgeo.GeoApp
 import org.matrixgeo.R
 import org.matrixgeo.data.TrackPoint
+import org.matrixgeo.hasPermission
 import org.matrixgeo.matrix.Beacon
-import org.matrixgeo.matrix.Fix
-import org.matrixgeo.matrix.GeoUri
 import org.matrixgeo.matrix.MatrixSession
 import org.matrixgeo.matrix.Role
 import org.matrixgeo.matrix.RoomEvent
-import org.matrixgeo.matrix.jsonOrNull
 import org.matrixgeo.ui.MainActivity
 
 /**
@@ -83,7 +81,7 @@ class ObserverController(private val app: GeoApp) {
         val parsed = when (e.type) {
             Beacon.BEACON_TYPE -> Beacon.parseBeacon(e.contentJson)
             Beacon.TRACK_TYPE -> Beacon.parseTrack(e.contentJson)
-            "m.room.message" -> parseStaticLocation(e.contentJson)?.let { Beacon.Parsed(null, listOf(it)) }
+            Beacon.MESSAGE_TYPE -> Beacon.parseLocationMessage(e.contentJson)
             else -> null
         } ?: return
         val fixes = parsed.fixes
@@ -118,7 +116,7 @@ class ObserverController(private val app: GeoApp) {
     }
 
     /** Будильник на момент, когда молчание станет дольше SILENCE_MS; без трансляции снимается. */
-    fun armSilenceCheck() {
+    private fun armSilenceCheck() {
         val p = app.matrix.profile ?: return
         val am = app.getSystemService(AlarmManager::class.java)
         val beacon = app.matrix.peerBeacon.value
@@ -170,7 +168,8 @@ class ObserverController(private val app: GeoApp) {
         val silence = beacon.silenceMs(latest, now)
         if (silence < SILENCE_MS) return
         val last = if (latest != null) "последняя в ${Fmt.time(latest)}" else "точек ещё не было"
-        val battery = app.db.latestTrack(1).firstOrNull()?.fix?.battery?.let { ", заряд был $it %" }.orEmpty()
+        val battery = app.db.latestTrack(1).firstOrNull()?.fix?.battery
+            ?.let { ", заряд был ${Fmt.battery(it)}" }.orEmpty()
         val text = if (synced) {
             "Нет точек ${silence / 60_000} мин, $last$battery"
         } else {
@@ -258,16 +257,6 @@ class ObserverController(private val app: GeoApp) {
         }
     }
 
-    private fun parseStaticLocation(json: String): Fix? {
-        val c = jsonOrNull(json) ?: return null
-        if (c.optString("msgtype") != "m.location") return null
-        val uri = c.optJSONObject("org.matrix.msc3488.location")?.optString("uri")?.takeIf { it.isNotEmpty() }
-            ?: c.optString("geo_uri")
-        val point = GeoUri.parse(uri) ?: return null
-        val ts = c.optLong("org.matrix.msc3488.ts", 0L).takeIf { it > 0 } ?: return null
-        return Fix(point, ts)
-    }
-
     /**
      * Уведомляет о начале и конце трансляции один раз на каждое состояние
      * beacon_info: состояние комнаты перечитывается после каждой синхронизации, а
@@ -275,25 +264,27 @@ class ObserverController(private val app: GeoApp) {
      */
     private fun onBeaconInfo(info: Beacon.Info) {
         val live = info.isLiveAt(System.currentTimeMillis())
-        val key = "${info.eventId}|$live"
+        // Продление трансляции без срока приходит новым beacon_info, и уведомлять о
+        // нём как о начале незачем.
+        val key = if (live && info.endless) "endless" else "${info.eventId}|$live"
         armSilenceCheck()
-        if (prefs.getString("last_info", null) == key) return
-        prefs.edit { putString("last_info", key) }
+        if (prefs.getString(KEY_LAST_INFO, null) == key) return
+        prefs.edit { putString(KEY_LAST_INFO, key) }
         if (!live) app.getSystemService(NotificationManager::class.java).cancel(SILENCE_ID)
         if (app.foreground.value) return
-        val text = if (live) {
-            "${info.sender} начал трансляцию до ${Fmt.time(info.expiresAt)}"
-        } else {
-            "${info.sender} закончил трансляцию"
+        val text = when {
+            live && info.endless -> "${info.sender} начал трансляцию без срока"
+            live -> "${info.sender} начал трансляцию до ${Fmt.time(info.expiresAt)}"
+            else -> "${info.sender} закончил трансляцию"
         }
         notify(INFO_ID, "Трансляция геолокации", text, alert = true)
     }
 
     private fun notifyPoint(p: TrackPoint, added: Int) {
-        val acc = p.fix.point.accuracyM?.let { ", ±${it.toInt()} м" } ?: ""
+        val acc = p.fix.point.accuracyM?.let { ", ${Fmt.accuracy(it)}" }.orEmpty()
         val enc = if (p.encrypted) "зашифрована" else "БЕЗ шифрования"
         val more = if (added > 1) ", пришло точек: $added" else ""
-        val battery = p.fix.battery?.let { ", заряд $it %" } ?: ""
+        val battery = p.fix.battery?.let { ", заряд ${Fmt.battery(it)}" }.orEmpty()
         notify(
             POINT_ID,
             "Точка ${p.sender}",
@@ -303,17 +294,7 @@ class ObserverController(private val app: GeoApp) {
     }
 
     private fun notify(id: Int, title: String, text: String, alert: Boolean) {
-        if (ContextCompat.checkSelfPermission(app, android.Manifest.permission.POST_NOTIFICATIONS) !=
-            android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) {
-            return
-        }
-        val open = PendingIntent.getActivity(
-            app,
-            0,
-            Intent(app, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE,
-        )
+        if (!app.hasPermission(Manifest.permission.POST_NOTIFICATIONS)) return
         val channel = when (id) {
             SILENCE_ID -> CHANNEL_SILENCE
             INFO_ID -> CHANNEL_INFO
@@ -323,7 +304,7 @@ class ObserverController(private val app: GeoApp) {
             .setSmallIcon(R.drawable.ic_share)
             .setContentTitle(title)
             .setContentText(text)
-            .setContentIntent(open)
+            .setContentIntent(MainActivity.pendingOpen(app))
             .setOnlyAlertOnce(!alert)
             .setAutoCancel(true)
             .build()
@@ -361,7 +342,8 @@ class ObserverController(private val app: GeoApp) {
         private const val KEY_SILENCE_FOR = "silence_for"
         private const val KEY_HISTORY_DAYS = "history_days"
         private const val KEY_PRUNED_AT = "pruned_at"
-        const val DEFAULT_HISTORY_DAYS = 30
+        private const val KEY_LAST_INFO = "last_info"
+        private const val DEFAULT_HISTORY_DAYS = 30
         private const val PRUNE_INTERVAL_MS = 3600_000L
         private const val GAP_CHECK_DELAY_MS = 20_000L
         private const val GAP_SLACK_MS = 5_000L

@@ -6,19 +6,22 @@ import java.util.Locale
 data class GeoPoint(val lat: Double, val lon: Double, val accuracyM: Double?)
 
 object GeoUri {
-    /**
-     * Шесть знаков после запятой дают около 0,1 м, точнее спутник всё равно не мерит.
-     * Locale.ROOT обязателен: в русской локали String.format ставит десятичную
-     * запятую, и получается "geo:55,755800,37,617300", который никто не разберёт.
-     */
     fun format(p: GeoPoint): String {
-        val base = String.format(Locale.ROOT, "geo:%.6f,%.6f", p.lat, p.lon)
+        val base = "geo:" + coords(p)
         return if (p.accuracyM != null) {
             base + String.format(Locale.ROOT, ";u=%.0f", p.accuracyM)
         } else {
             base
         }
     }
+
+    /**
+     * Широта и долгота через запятую, как в geo URI. Шесть знаков после запятой
+     * дают около 0,1 м, точнее спутник всё равно не мерит. Locale.ROOT обязателен:
+     * в русской локали String.format ставит десятичную запятую, и получается
+     * "55,755800,37,617300", который никто не разберёт.
+     */
+    fun coords(p: GeoPoint): String = String.format(Locale.ROOT, "%.6f,%.6f", p.lat, p.lon)
 
     /** Возвращает null, если строка не geo URI или координаты вне допустимых границ. */
     fun parse(uri: String): GeoPoint? {

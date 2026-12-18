@@ -13,7 +13,7 @@ import org.matrixgeo.matrix.Fix
 import org.matrixgeo.matrix.GeoPoint
 
 /** Точка в очереди на отправку. */
-data class OutboxRow(val id: Long, val roomId: String, val beaconId: String, val fix: Fix, val attempts: Int)
+data class OutboxRow(val id: Long, val roomId: String, val beaconId: String, val fix: Fix)
 
 /** Точка, принятая наблюдателем и расшифрованная. */
 data class TrackPoint(
@@ -110,11 +110,7 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 3) {
             ContentValues().apply {
                 put("room_id", roomId)
                 put("beacon_id", beaconId)
-                put("lat", fix.point.lat)
-                put("lon", fix.point.lon)
-                put("acc", fix.point.accuracyM)
-                put("ts", fix.ts)
-                put("battery", fix.battery)
+                putFix(fix)
             },
         )
         if (outboxCount() > OUTBOX_LIMIT) thinOutbox()
@@ -146,7 +142,7 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 3) {
 
     fun peekOutbox(limit: Int): List<OutboxRow> =
         readableDatabase.rawQuery(
-            "SELECT id, room_id, beacon_id, lat, lon, acc, ts, battery, attempts FROM outbox ORDER BY id LIMIT ?",
+            "SELECT id, room_id, beacon_id, lat, lon, acc, ts, battery FROM outbox ORDER BY id LIMIT ?",
             arrayOf(limit.toString()),
         ).use { c ->
             buildList {
@@ -157,7 +153,6 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 3) {
                             roomId = c.getString(1),
                             beaconId = c.getString(2),
                             fix = c.fix(3),
-                            attempts = c.getInt(8),
                         ),
                     )
                 }
@@ -168,11 +163,6 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 3) {
         if (ids.isEmpty()) return
         writableDatabase.execSQL("DELETE FROM outbox WHERE id IN (${ids.joinToString(",")})")
         bump()
-    }
-
-    fun markAttempt(ids: Collection<Long>) {
-        if (ids.isEmpty()) return
-        writableDatabase.execSQL("UPDATE outbox SET attempts = attempts + 1 WHERE id IN (${ids.joinToString(",")})")
     }
 
     fun outboxCount(): Int =
@@ -201,11 +191,7 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 3) {
                     null,
                     ContentValues().apply {
                         put("beacon_id", beaconId)
-                        put("lat", f.point.lat)
-                        put("lon", f.point.lon)
-                        put("acc", f.point.accuracyM)
-                        put("ts", f.ts)
-                        put("battery", f.battery)
+                        putFix(f)
                     },
                 )
             }
@@ -216,12 +202,13 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 3) {
         }
     }
 
-    /** Отправленные точки трансляции новее since, старые первыми, не больше limit самых новых. */
-    fun sentSince(beaconId: String, since: Long, limit: Int): List<Fix> =
-        readableDatabase.rawQuery(
+    /** Отправленные точки трансляций beaconIds новее since, старые первыми, не больше limit самых новых. */
+    fun sentSince(beaconIds: List<String>, since: Long, limit: Int): List<Fix> {
+        val marks = beaconIds.joinToString { "?" }
+        return readableDatabase.rawQuery(
             "SELECT lat, lon, acc, ts, battery FROM (SELECT lat, lon, acc, ts, battery FROM sent " +
-                "WHERE beacon_id = ? AND ts > ? ORDER BY ts DESC LIMIT ?) ORDER BY ts",
-            arrayOf(beaconId, since.toString(), limit.toString()),
+                "WHERE beacon_id IN ($marks) AND ts > ? ORDER BY ts DESC LIMIT ?) ORDER BY ts",
+            (beaconIds + listOf(since.toString(), limit.toString())).toTypedArray(),
         ).use { c ->
             buildList {
                 while (c.moveToNext()) {
@@ -229,6 +216,7 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 3) {
                 }
             }
         }
+    }
 
     /** Время снятия самой новой принятой точки собеседника, null если точек нет. */
     fun latestTrackTs(sender: String): Long? =
@@ -251,11 +239,7 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 3) {
                         put("sender", p.sender)
                         put("device", p.senderDevice)
                         put("beacon_id", p.beaconId)
-                        put("lat", p.fix.point.lat)
-                        put("lon", p.fix.point.lon)
-                        put("acc", p.fix.point.accuracyM)
-                        put("ts", p.fix.ts)
-                        put("battery", p.fix.battery)
+                        putFix(p.fix)
                         put("server_ts", p.serverTs)
                         put("encrypted", if (p.encrypted) 1 else 0)
                         put("verified", if (p.verified) 1 else 0)
@@ -330,6 +314,15 @@ class GeoDb(context: Context) : SQLiteOpenHelper(context, "geo.db", null, 3) {
         writableDatabase.delete("track", null, null)
         writableDatabase.delete("sent", null, null)
         bump()
+    }
+
+    // Колонки lat, lon, acc, ts, battery одинаковы в outbox, sent и track.
+    private fun ContentValues.putFix(f: Fix) {
+        put("lat", f.point.lat)
+        put("lon", f.point.lon)
+        put("acc", f.point.accuracyM)
+        put("ts", f.ts)
+        put("battery", f.battery)
     }
 
     // Колонки lat, lon, acc, ts, battery подряд, начиная с from.

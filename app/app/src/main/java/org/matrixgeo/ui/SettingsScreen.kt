@@ -12,6 +12,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -34,17 +35,17 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -54,7 +55,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -62,14 +62,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.matrix.rustcomponents.sdk.RecoveryState
-import org.matrixgeo.Fmt
+import org.matrixgeo.BuildConfig
 import org.matrixgeo.R
+import org.matrixgeo.hasPermission
 import org.matrixgeo.location.MicrogLocationSource
 import org.matrixgeo.matrix.Profile
 import org.matrixgeo.matrix.Role
-import org.matrixgeo.matrix.SyncStatus
 import org.matrixgeo.push.PushState
-import org.matrixgeo.share.ShareService
 
 @Composable
 fun SettingsScreen(vm: MainViewModel, profile: Profile, padding: PaddingValues, onOpenDebug: () -> Unit) {
@@ -84,10 +83,13 @@ fun SettingsScreen(vm: MainViewModel, profile: Profile, padding: PaddingValues, 
         BackgroundSection(vm, profile.role)
         if (profile.role == Role.OBSERVER) MapSection(vm)
         Spacer(Modifier.height(16.dp))
-        ListItem(
-            onClick = onOpenDebug,
-            trailingContent = { Icon(painterResource(R.drawable.ms_chevron_right), contentDescription = null) },
-        ) { Text("Отладка") }
+        // Отладка с переключателем постоянного опроса нужна для замеров, в выпускную сборку не идёт.
+        if (BuildConfig.DEBUG) {
+            ListItem(
+                onClick = onOpenDebug,
+                trailingContent = { Icon(painterResource(R.drawable.ms_chevron_right), contentDescription = null) },
+            ) { Text("Отладка") }
+        }
         LogoutButton(vm, profile.role)
     }
 }
@@ -148,11 +150,12 @@ private fun VerifyMethodsSheet(
     onType: () -> Unit,
     onEmoji: () -> Unit,
 ) {
-    val state = rememberModalBottomSheetState()
+    val state = rememberBottomSheetState(initialValue = SheetValue.Hidden)
     val scope = rememberCoroutineScope()
+
     // Действие после того, как панель уехала: иначе диалог или запрос разрешения
     // камеры открывается под ней.
-    val pick = { action: () -> Unit ->
+    fun pick(action: () -> Unit) {
         scope.launch { state.hide() }.invokeOnCompletion {
             onDismiss()
             action()
@@ -173,7 +176,7 @@ private fun VerifyMethodsSheet(
 }
 
 @Composable
-private fun Method(icon: Int, title: String, hint: String, onClick: () -> Unit) {
+private fun Method(@DrawableRes icon: Int, title: String, hint: String, onClick: () -> Unit) {
     ListItem(
         onClick = onClick,
         leadingContent = { Icon(painterResource(icon), contentDescription = null) },
@@ -224,10 +227,11 @@ private fun BackgroundSection(vm: MainViewModel, role: Role) {
     val push by vm.push.state.collectAsStateWithLifecycle()
     val registered by vm.push.registered.collectAsStateWithLifecycle()
 
-    val fine = remember(tick) { granted(context, Manifest.permission.ACCESS_FINE_LOCATION) }
-    val background = remember(tick) { granted(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION) }
+    val fine = remember(tick) { context.hasPermission(Manifest.permission.ACCESS_FINE_LOCATION) }
+    val background = remember(tick) { context.hasPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) }
     val notifications = remember(tick) {
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || granted(context, Manifest.permission.POST_NOTIFICATIONS)
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            context.hasPermission(Manifest.permission.POST_NOTIFICATIONS)
     }
     val battery = remember(tick) {
         context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName)
@@ -269,11 +273,14 @@ private fun BackgroundSection(vm: MainViewModel, role: Role) {
         requestBatteryExemption(context)
     }
     val distributorName = remember(push.distributor) { push.distributor?.let { appLabel(context, it) } }
-    val pushProblem = push.distributors.isEmpty() || push.distributor == null || !registered
+    val pushProblem = pushProblem(push, distributorName, registered)
     ListItem(
         supportingContent = {
-            val text = pushText(push, distributorName, registered)
-            if (pushProblem) Text(text, color = MaterialTheme.colorScheme.error) else Text(text)
+            if (pushProblem != null) {
+                Text(pushProblem, color = MaterialTheme.colorScheme.error)
+            } else {
+                Text(distributorName ?: push.distributor.orEmpty())
+            }
         },
         trailingContent = {
             if (push.distributors.size > 1 && push.distributor == null) {
@@ -354,55 +361,6 @@ private fun MapSection(vm: MainViewModel) {
     }
 }
 
-/** Сведения для разбора и показа: учётная запись, синхронизация, источники точек и push. */
-@Composable
-fun DebugScreen(vm: MainViewModel, profile: Profile, padding: PaddingValues) {
-    val context = LocalContext.current
-    val sync by vm.session.sync.collectAsStateWithLifecycle()
-    val room by vm.session.room.collectAsStateWithLifecycle()
-    val push by vm.push.state.collectAsStateWithLifecycle()
-    val share by ShareService.status.collectAsStateWithLifecycle()
-    val continuous by vm.continuousPolling.collectAsStateWithLifecycle()
-    val microg by produceState("проверяется") {
-        value = withContext(Dispatchers.IO) { MicrogLocationSource.detectTarget(context) } ?: "не найден"
-    }
-
-    Column(
-        Modifier
-            .fillMaxSize()
-            .padding(padding)
-            .verticalScroll(rememberScrollState()),
-    ) {
-        if (profile.role == Role.SENDER) {
-            // Режим без экономии нужен для сравнения в замерах и не сохраняется.
-            ListItem(
-                checked = continuous,
-                onCheckedChange = vm::setContinuousPolling,
-                trailingContent = { Switch(checked = continuous, onCheckedChange = null) },
-            ) { Text("Опрос раз в 5 с") }
-        }
-        CopyableItem("Учётная запись", profile.userId)
-        CopyableItem("Устройство", profile.deviceId)
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-            InfoRow("Синхронизация", syncText(sync))
-            InfoRow("Комната", room?.let { "${it.membership}, ${it.encryption}" } ?: "нет")
-            if (profile.role == Role.SENDER) {
-                InfoRow("Режим", if (share.active) modeName(share) else "нет трансляции")
-                InfoRow("Отправлено точек", share.sentPoints.toString())
-                InfoRow("В очереди", share.queued.toString())
-                InfoRow("microG", microg)
-            }
-            InfoRow("Push", push.distributor ?: "нет")
-            push.error?.let { InfoRow("Ошибка push", it) }
-            if (push.pushes >
-                0
-            ) {
-                InfoRow("Push получено", "${push.pushes}, последний в ${Fmt.time(push.lastPushAt ?: 0)}")
-            }
-        }
-    }
-}
-
 @Composable
 private fun LogoutButton(vm: MainViewModel, role: Role) {
     var confirm by rememberSaveable { mutableStateOf(false) }
@@ -436,9 +394,6 @@ private fun LogoutButton(vm: MainViewModel, role: Role) {
     }
 }
 
-private fun granted(context: Context, permission: String) =
-    ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
-
 // Прямой запрос исключения требует разрешения REQUEST_IGNORE_BATTERY_OPTIMIZATIONS;
 // для трансляции геолокации и мессенджера это допустимый случай по правилам Android.
 @SuppressLint("BatteryLife")
@@ -456,17 +411,12 @@ private fun appLabel(context: Context, pkg: String): String = try {
     pkg
 }
 
-private fun pushText(s: PushState, name: String?, registered: Boolean): String = when {
+/** Что мешает push, null если распределитель выбран и сервер подключён. */
+private fun pushProblem(s: PushState, name: String?, registered: Boolean): String? = when {
     s.distributors.isEmpty() -> "Нет приложения ntfy"
     s.distributor == null -> "Приложение не выбрано"
     !registered -> "$name, не подключено к серверу"
-    else -> name ?: s.distributor
-}
-
-private fun syncText(s: SyncStatus): String {
-    val mode = if (s.continuous) "постоянная" else "по push"
-    val last = s.lastOkAt?.let { ", ${Fmt.time(it)}" }.orEmpty()
-    return mode + last
+    else -> null
 }
 
 private val HISTORY_CHOICES = listOf(7, 30, 90, 0)

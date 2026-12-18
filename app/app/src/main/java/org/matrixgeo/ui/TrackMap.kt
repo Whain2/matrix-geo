@@ -1,8 +1,6 @@
 package org.matrixgeo.ui
 
-import android.annotation.SuppressLint
 import android.view.Gravity
-import android.view.MotionEvent
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.runtime.Composable
@@ -45,9 +43,9 @@ import kotlin.math.sin
 
 /**
  * Трек собеседника на карте MapLibre с подложкой OpenFreeMap. Координаты точек на
- * сервер карт не уходят, но он получает запросы тайлов: видит, какой район и с
- * какого адреса смотрят. Кому это не подходит, переключается на схему без подложки
- * (TrackCanvas), она ничего в сеть не отправляет.
+ * сервер карт не уходят, но он получает запросы фрагментов карты: видит, какой
+ * район и с какого адреса смотрят. Кому это не подходит, переключается на схему
+ * без подложки (TrackCanvas), она ничего в сеть не отправляет.
  *
  * MapView - обычный View со своим жизненным циклом, в Compose он встраивается через
  * AndroidView, а события жизненного цикла экрана передаются ему вручную: без
@@ -74,7 +72,6 @@ fun TrackMap(
         MapLibre.getInstance(context.applicationContext)
         MapView(context).apply {
             onCreate(null)
-            disallowParentScroll()
             getMapAsync { m ->
                 m.uiSettings.setRotateGesturesEnabled(false)
                 m.uiSettings.setTiltGesturesEnabled(false)
@@ -142,16 +139,6 @@ fun TrackMap(
 
             follow -> m.animateCamera(CameraUpdateFactory.newLatLng(LatLng(last.fix.point.lat, last.fix.point.lon)))
         }
-    }
-}
-
-// Карта внутри прокручиваемого экрана: без запрета вертикальный жест сдвигал бы
-// экран, а не карту.
-@SuppressLint("ClickableViewAccessibility")
-private fun MapView.disallowParentScroll() {
-    setOnTouchListener { v, e ->
-        if (e.actionMasked == MotionEvent.ACTION_DOWN) v.parent?.requestDisallowInterceptTouchEvent(true)
-        false
     }
 }
 
@@ -267,7 +254,7 @@ private fun feature(geometry: JSONObject, props: JSONObject = JSONObject()) =
 private fun collection(features: List<JSONObject>) =
     JSONObject().put("type", "FeatureCollection").put("features", JSONArray(features))
 
-// Тот же стиль, что у Element Web стенда: бесплатный, без ключа API.
+// OpenFreeMap Liberty: бесплатный, без ключа API.
 private const val STYLE_URL = "https://tiles.openfreemap.org/styles/liberty"
 private const val EMPTY = """{"type":"FeatureCollection","features":[]}"""
 private const val SRC_LINE = "mg-line"
@@ -280,7 +267,6 @@ private const val SRC_LAST = "mg-last"
 private val COLOR_NEW = MapTrackColor.toArgb()
 private val COLOR_OLD = MapTrackColor.copy(alpha = 0.3f).toArgb()
 private const val COLOR_WHITE = 0xFFFFFFFF.toInt()
-private const val M_PER_DEG = 111_195.0
 private const val CIRCLE_STEPS = 48
 private const val MAX_ZOOM = 18.0
 private const val SINGLE_POINT_ZOOM = 16.0

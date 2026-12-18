@@ -61,6 +61,7 @@ import org.matrix.rustcomponents.sdk.SqliteStoreBuilder
 import org.matrix.rustcomponents.sdk.SyncSettingsV2
 import org.matrix.rustcomponents.sdk.TaskHandle
 import org.matrix.rustcomponents.sdk.VerificationState
+import org.matrixgeo.R
 import uniffi.matrix_sdk_base.EncryptionState
 import uniffi.ruma_events.MessageLikeEventType
 import uniffi.ruma_events.StateEventType
@@ -82,10 +83,12 @@ data class RoomEvent(
     val verified: Boolean,
 )
 
+/** Отправленный beacon_info своей трансляции. */
+data class SentBeaconInfo(val roomId: String, val eventId: String, val startTs: Long)
+
 data class SyncStatus(
     val lastOkAt: Long? = null,
     val lastError: String? = null,
-    val failuresInRow: Int = 0,
     val nextRetryAt: Long? = null,
     val continuous: Boolean = false,
 )
@@ -93,7 +96,6 @@ data class SyncStatus(
 // Счётчиков участников здесь нет: при обычном /sync без ленивой загрузки участников
 // сервер не присылает сводку комнаты, и SDK показывает нули.
 data class RoomStatus(
-    val roomId: String,
     val membership: Membership,
     val encryption: EncryptionState,
 )
@@ -125,6 +127,7 @@ class MatrixSession(
     }
 
     private val sessionsDir = File(context.applicationContext.filesDir, "sessions")
+    private val appName = context.getString(R.string.app_name)
     private val lock = Mutex()
 
     // Один запрос /sync за раз: параллельные запросы с одним токеном получили бы одни
@@ -144,9 +147,6 @@ class MatrixSession(
 
     /** beacon_info собеседника из состояния комнаты: идёт ли его трансляция. */
     val peerBeacon: StateFlow<Beacon.Info?> = _peerBeacon.asStateFlow()
-
-    private val _ownBeacon = MutableStateFlow<Beacon.Info?>(null)
-    val ownBeacon: StateFlow<Beacon.Info?> = _ownBeacon.asStateFlow()
 
     // Буфер с запасом: подписчики (служба, наблюдатель) пишут в базу и могут
     // отставать от пачки событий после долгого отсутствия связи.
@@ -176,7 +176,7 @@ class MatrixSession(
             }
 
             override suspend fun sendPairMac(mac: String) {
-                val c = client ?: error("нет сессии")
+                val c = requireClient()
                 val content = JSONObject().put("mac", mac).toString()
                 withEncryptedRoom(c, ensureRoom()) { r -> r.sendRaw(PairingMac.EVENT_TYPE, content, REQUEST) }
             }
@@ -276,6 +276,11 @@ class MatrixSession(
         peerUserId: String,
         recoveryKey: String,
     ) {
+        // По HTTP пароль и токен доступа ушли бы открытым текстом.
+        if (server.trim().startsWith("http://", ignoreCase = true)) {
+            _state.value = State.Failed("Нужен адрес сервера по HTTPS")
+            return
+        }
         _state.value = State.Busy
         val dirName = UUID.randomUUID().toString()
         val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
@@ -341,8 +346,10 @@ class MatrixSession(
      * отказывается сверять других пользователей. Закрытые ключи достаются из
      * хранилища секретов на сервере ключом восстановления, тогда подпись
      * собеседника, поставленная сверкой, остаётся в силе. Без ключа они
-     * пересоздаются паролем, который у приложения есть только в момент входа, и
-     * собеседнику нужно сверять учётную запись заново.
+     * пересоздаются, и собеседнику нужно сверять учётную запись заново. Synapse
+     * подтверждает сброс паролем, который у приложения есть только в момент входа,
+     * сервер с MAS (matrix.org) пароль не принимает и ждёт подтверждения на своей
+     * странице, ссылку на неё показывает диалог через [resetApproval].
      *
      * Неверный ключ восстановления прерывает вход: молча пересоздавать ключи, когда
      * пользователь хотел их восстановить, хуже, чем попросить ввести ключ снова.
@@ -444,7 +451,7 @@ class MatrixSession(
 
     /** Новый ключ восстановления вместо прежнего, например если прежний не записан. */
     suspend fun newRecoveryKey(): String {
-        val enc = client?.encryption() ?: error("нет сессии")
+        val enc = requireClient().encryption()
         val key = when (knownRecoveryState(enc)) {
             RecoveryState.ENABLED, RecoveryState.INCOMPLETE -> enc.resetRecoveryKey()
             else -> enc.enableRecovery(false, null, RecoveryProgressLog)
@@ -521,9 +528,9 @@ class MatrixSession(
      * Возвращает комнату 1:1 с собеседником, при необходимости создаёт её. Комната без
      * шифрования не подходит, вместо неё создаётся новая.
      */
-    suspend fun ensureRoom(): String {
-        val c = client ?: error("нет сессии")
-        val p = profile ?: error("нет сессии")
+    private suspend fun ensureRoom(): String {
+        val c = requireClient()
+        val p = requireProfile()
         p.roomId?.let { id ->
             c.getRoom(id)?.use { r ->
                 if (r.membership() == Membership.JOINED &&
@@ -553,13 +560,13 @@ class MatrixSession(
         return id
     }
 
-    /** Начало трансляции: beacon_info с live=true. Возвращает его с id события. */
-    suspend fun startShare(durationMs: Long): Pair<String, Beacon.Info> {
-        val c = client ?: error("нет сессии")
-        val p = profile ?: error("нет сессии")
+    /** Начало трансляции: beacon_info с live=true. */
+    suspend fun startShare(durationMs: Long, endless: Boolean): SentBeaconInfo {
+        val c = requireClient()
+        val p = requireProfile()
         val roomId = ensureRoom()
         val now = System.currentTimeMillis()
-        val content = Beacon.infoContent(true, now, durationMs, DESCRIPTION)
+        val content = Beacon.infoContent(true, now, durationMs, DESCRIPTION, endless)
         val id = withEncryptedRoom(c, roomId) { r ->
             // Ключ Megolm, полученный собеседником до проверки шифрования, остаётся у
             // него непроверенным навсегда. С новым ключом на трансляцию точки
@@ -567,19 +574,29 @@ class MatrixSession(
             r.discardRoomKey()
             r.sendStateEventRaw(Beacon.INFO_TYPE, p.userId, content.toString(), REQUEST)
         }
-        val info = Beacon.Info(id, p.userId, true, now, durationMs, DESCRIPTION)
-        _ownBeacon.value = info
-        return roomId to info
+        return SentBeaconInfo(roomId, id, now)
+    }
+
+    /**
+     * Следующий отрезок трансляции без срока: новый beacon_info заменяет прежний в
+     * состоянии комнаты, следующие точки ссылаются на него. Ключ Megolm не меняется:
+     * доверие к собеседнику за отрезок не менялось.
+     */
+    suspend fun renewShare(roomId: String, timeoutMs: Long): SentBeaconInfo {
+        val now = System.currentTimeMillis()
+        val id = sendBeaconInfo(roomId, Beacon.infoContent(true, now, timeoutMs, DESCRIPTION, endless = true))
+        return SentBeaconInfo(roomId, id, now)
     }
 
     /** Конец трансляции: тот же beacon_info с live=false, как требует MSC3489. */
     suspend fun stopShare(roomId: String, startTs: Long, timeoutMs: Long) {
-        val c = client ?: error("нет сессии")
-        val p = profile ?: error("нет сессии")
-        val content = Beacon.infoContent(false, startTs, timeoutMs, DESCRIPTION)
-        val room = c.getRoom(roomId) ?: error("комната $roomId не найдена")
-        room.use { r -> r.sendStateEventRaw(Beacon.INFO_TYPE, p.userId, content.toString(), REQUEST) }
-        _ownBeacon.update { it?.copy(live = false) }
+        sendBeaconInfo(roomId, Beacon.infoContent(false, startTs, timeoutMs, DESCRIPTION))
+    }
+
+    private suspend fun sendBeaconInfo(roomId: String, content: JSONObject): String {
+        val userId = requireProfile().userId
+        val room = requireClient().getRoom(roomId) ?: error("комната $roomId не найдена")
+        return room.use { r -> r.sendStateEventRaw(Beacon.INFO_TYPE, userId, content.toString(), REQUEST) }
     }
 
     /**
@@ -592,11 +609,9 @@ class MatrixSession(
      */
     suspend fun sendFixes(roomId: String, beaconId: String, fixes: List<Fix>) {
         if (fixes.isEmpty()) return
-        val c = client ?: error("нет сессии")
+        val c = requireClient()
         withEncryptedRoom(c, roomId) { r ->
-            fixes.dropLast(1).chunked(Beacon.TRACK_MAX_POINTS).forEach { chunk ->
-                r.sendRaw(Beacon.TRACK_TYPE, Beacon.trackContent(beaconId, chunk).toString(), REQUEST)
-            }
+            r.sendTrack(beaconId, fixes.dropLast(1))
             r.sendRaw(Beacon.BEACON_TYPE, Beacon.beaconContent(beaconId, fixes.last()).toString(), REQUEST)
         }
     }
@@ -607,11 +622,13 @@ class MatrixSession(
      */
     suspend fun sendTrack(roomId: String, beaconId: String, fixes: List<Fix>) {
         if (fixes.isEmpty()) return
-        val c = client ?: error("нет сессии")
-        withEncryptedRoom(c, roomId) { r ->
-            fixes.chunked(Beacon.TRACK_MAX_POINTS).forEach { chunk ->
-                r.sendRaw(Beacon.TRACK_TYPE, Beacon.trackContent(beaconId, chunk).toString(), REQUEST)
-            }
+        val c = requireClient()
+        withEncryptedRoom(c, roomId) { r -> r.sendTrack(beaconId, fixes) }
+    }
+
+    private suspend fun Room.sendTrack(beaconId: String, fixes: List<Fix>) {
+        fixes.chunked(Beacon.TRACK_MAX_POINTS).forEach { chunk ->
+            sendRaw(Beacon.TRACK_TYPE, Beacon.trackContent(beaconId, chunk).toString(), REQUEST)
         }
     }
 
@@ -622,7 +639,7 @@ class MatrixSession(
      * в фоне не узнал бы, что трансляция закончилась.
      */
     suspend fun ensureBeaconInfoPushRule() {
-        val c = client ?: error("нет сессии")
+        val c = requireClient()
         c.getNotificationSettings().setCustomPushRule(
             ruleId = "org.matrixgeo.beacon_info",
             ruleKind = RuleKind.Override,
@@ -633,7 +650,7 @@ class MatrixSession(
 
     /** Команда собеседнику, шифруется как любое событие комнаты. */
     suspend fun sendCommand(action: String, since: Long? = null): String {
-        val c = client ?: error("нет сессии")
+        val c = requireClient()
         val roomId = profile?.roomId ?: error("комната с собеседником ещё не создана")
         val content = Beacon.commandContent(action, UUID.randomUUID().toString(), since)
         return withEncryptedRoom(c, roomId) { r ->
@@ -647,13 +664,13 @@ class MatrixSession(
      * синхронизацией, так что распределитель push не видит даже зашифрованного текста.
      */
     suspend fun setPusher(endpoint: String, gatewayUrl: String) {
-        val c = client ?: error("нет сессии")
+        val c = requireClient()
         c.setPusher(
             identifiers = PusherIdentifiers(pushkey = endpoint, appId = PUSH_APP_ID),
             kind = PusherKind.Http(
                 HttpPusherData(url = gatewayUrl, format = PushFormat.EVENT_ID_ONLY, defaultPayload = null),
             ),
-            appDisplayName = "Matrix Geo",
+            appDisplayName = appName,
             deviceDisplayName = Build.MODEL,
             profileTag = null,
             lang = "ru",
@@ -665,6 +682,10 @@ class MatrixSession(
         val c = client ?: return
         c.deletePusher(PusherIdentifiers(pushkey = endpoint, appId = PUSH_APP_ID))
     }
+
+    private fun requireClient(): Client = client ?: error("нет сессии")
+
+    private fun requireProfile(): Profile = profile ?: error("нет сессии")
 
     private suspend fun <T> withEncryptedRoom(c: Client, roomId: String, block: suspend (Room) -> T): T {
         val room = c.getRoom(roomId) ?: error("комната $roomId не найдена")
@@ -756,7 +777,6 @@ class MatrixSession(
                 _sync.update {
                     it.copy(
                         lastError = e.message ?: e.javaClass.simpleName,
-                        failuresInRow = it.failuresInRow + 1,
                         nextRetryAt = System.currentTimeMillis() + wait,
                     )
                 }
@@ -769,7 +789,7 @@ class MatrixSession(
     private suspend fun doSync(c: Client, timeoutMs: Long) {
         val r = c.syncOnceV2(SyncSettingsV2(timeoutMs = timeoutMs.toULong()))
         _sync.update {
-            it.copy(lastOkAt = System.currentTimeMillis(), lastError = null, failuresInRow = 0, nextRetryAt = null)
+            it.copy(lastOkAt = System.currentTimeMillis(), lastError = null, nextRetryAt = null)
         }
         acceptPeerInvites(c, r.rooms.invited)
         if (profile?.roomId == null) findJoinedRoom(c)?.let { rememberRoom(it) }
@@ -869,7 +889,6 @@ class MatrixSession(
         }
         room.use { r ->
             _room.value = RoomStatus(
-                roomId = id,
                 membership = r.membership(),
                 encryption = r.encryptionState(),
             )
@@ -887,10 +906,8 @@ class MatrixSession(
             Log.w(TAG, "beacon_info не прочитан", e)
             return
         }
-        fun pick(user: String) = events.firstOrNull { it.stateKey == user }
+        _peerBeacon.value = events.firstOrNull { it.stateKey == p.peerUserId }
             ?.let { Beacon.parseInfo(it.eventId, it.sender, it.contentJson) }
-        _peerBeacon.value = pick(p.peerUserId)
-        pick(p.userId)?.let { _ownBeacon.value = it }
     }
 
     /**
@@ -954,7 +971,7 @@ class MatrixSession(
     private fun typeOf(e: RoomMessageLikeEvent, content: JSONObject): String = when (e.eventType) {
         MessageLikeEventType.Beacon -> Beacon.BEACON_TYPE
 
-        MessageLikeEventType.RoomMessage -> "m.room.message"
+        MessageLikeEventType.RoomMessage -> Beacon.MESSAGE_TYPE
 
         in VERIFICATION_TYPES -> "m.key.verification"
 
@@ -993,7 +1010,6 @@ class MatrixSession(
         }
         _room.value = null
         _peerBeacon.value = null
-        _ownBeacon.value = null
         _sync.value = SyncStatus()
         _newRecoveryKey.value = null
         _recovery.value = RecoveryState.UNKNOWN

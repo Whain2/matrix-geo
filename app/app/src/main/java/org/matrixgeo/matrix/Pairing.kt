@@ -11,9 +11,10 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * Код связывания, который одно устройство показывает QR-кодом, а второе открывает
- * системной камерой как ссылку matrixgeo://pair. В коде адрес сервера, Matrix ID и
- * роль показавшего и одноразовый секрет.
+ * Код связывания: ссылка matrixgeo://pair с адресом сервера, Matrix ID и ролью
+ * показавшего и одноразовым секретом. Одно устройство показывает её QR-кодом и
+ * текстом, второе читает QR своим сканером или получает текст вводом и через
+ * "Поделиться": не каждая системная камера открывает ссылку со своей схемой.
  *
  * Секрет на сервер не попадает: им подписываются эмодзи сверки (SAS), и подписи
  * уходят собеседнику вместо того, чтобы человек сравнивал эмодзи глазами. Подделать
@@ -42,8 +43,8 @@ data class PairingCode(
     override fun hashCode() = (homeserver.hashCode() * 31 + userId.hashCode()) * 31 + role.hashCode()
 
     companion object {
-        const val SCHEME = "matrixgeo"
-        const val HOST = "pair"
+        private const val SCHEME = "matrixgeo"
+        private const val HOST = "pair"
         private const val VERSION = "1"
         const val SECRET_BYTES = 16
 
@@ -61,7 +62,7 @@ data class PairingCode(
             if (u.scheme != SCHEME || u.host != HOST) return null
             val q = parseQuery(u.rawQuery ?: return null)
             if (q["v"] != VERSION) return null
-            val hs = q["hs"]?.takeIf { it.startsWith("https://") || it.startsWith("http://") } ?: return null
+            val hs = q["hs"]?.takeIf { it.startsWith("https://") } ?: return null
             val user = q["u"]?.takeIf { USER_ID.matches(it) } ?: return null
             val role = Role.entries.firstOrNull { it.name.lowercase() == q["r"] } ?: return null
             val encodedSecret = q["s"] ?: return null
@@ -131,7 +132,7 @@ object PairingMac {
  */
 class PairingSession(
     private val secret: ByteArray,
-    val side: Side,
+    private val side: Side,
     private val showerUser: String,
     private val scannerUser: String,
     private val until: Long,

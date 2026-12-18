@@ -126,24 +126,23 @@ fun CopyableItem(label: String, value: String) {
     ListItem(
         supportingContent = { Text(value, fontFamily = FontFamily.Monospace) },
         trailingContent = {
-            IconButton(onClick = { copyPlain(context, label, value) }) {
+            IconButton(onClick = { copyText(context, label, value) }) {
                 Icon(painterResource(R.drawable.ms_content_copy), contentDescription = "Копировать")
             }
         },
     ) { Text(label) }
 }
 
-private fun copyPlain(context: Context, label: String, text: String) {
-    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(label, text))
-}
-
 /**
- * Копирует секрет (ключ восстановления, код связывания). Android 13+ показывает
- * скопированный текст во всплывающем окне; с пометкой sensitive там точки.
+ * Копирует текст в буфер обмена. Android 13+ показывает скопированный текст во
+ * всплывающем окне; секрет (ключ восстановления, код связывания) копируется с
+ * sensitive, и там вместо него точки.
  */
-fun copySecret(context: Context, label: String, text: String) {
+fun copyText(context: Context, label: String, text: String, sensitive: Boolean = false) {
     val clip = ClipData.newPlainText(label, text)
-    clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
+    if (sensitive) {
+        clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
+    }
     context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
 }
 

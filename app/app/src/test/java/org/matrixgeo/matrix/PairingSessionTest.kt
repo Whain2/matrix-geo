@@ -10,8 +10,8 @@ import org.matrixgeo.matrix.PairingMac.Side
 
 class PairingSessionTest {
     private val secret = ByteArray(PairingCode.SECRET_BYTES) { it.toByte() }
-    private val shower = "@observer:matrix-geo.local"
-    private val scanner = "@phone:matrix-geo.local"
+    private val shower = "@observer:example.org"
+    private val scanner = "@phone:example.org"
     private val sas = "Dog Cat Lion Horse Unicorn Pig Elephant"
 
     private fun session(side: Side) = PairingSession(secret, side, shower, scanner, until = 1_000)

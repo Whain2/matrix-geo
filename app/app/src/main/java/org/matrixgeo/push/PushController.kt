@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.PowerManager
 import android.util.Log
+import androidx.core.content.edit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -18,11 +19,12 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import org.json.JSONObject
 import org.matrixgeo.GeoApp
+import org.matrixgeo.R
 import org.matrixgeo.matrix.MatrixSession
 import org.matrixgeo.matrix.Profile
 import org.matrixgeo.matrix.Role
+import org.matrixgeo.matrix.jsonOrNull
 import org.unifiedpush.android.connector.FailedReason
 import org.unifiedpush.android.connector.UnifiedPush
 import java.util.concurrent.atomic.AtomicInteger
@@ -31,7 +33,6 @@ data class PushState(
     val distributors: List<String> = emptyList(),
     val distributor: String? = null,
     val endpoint: String? = null,
-    val gateway: String? = null,
     // Учётная запись и устройство, для которых pusher зарегистрирован на сервере.
     val pusherFor: String? = null,
     val lastPushAt: Long? = null,
@@ -64,7 +65,6 @@ class PushController(private val app: GeoApp) {
     private val _state = MutableStateFlow(
         PushState(
             endpoint = prefs.getString("endpoint", null),
-            gateway = prefs.getString("gateway", null),
             pusherFor = prefs.getString("pusher_for", null),
         ),
     )
@@ -92,11 +92,11 @@ class PushController(private val app: GeoApp) {
         val saved = UnifiedPush.getAckDistributor(app) ?: UnifiedPush.getSavedDistributor(app)
         val distributors = _state.value.distributors
         when {
-            saved != null -> UnifiedPush.register(app, messageForDistributor = "Matrix Geo")
+            saved != null -> register()
 
             distributors.size == 1 -> {
                 UnifiedPush.saveDistributor(app, distributors.first())
-                UnifiedPush.register(app, messageForDistributor = "Matrix Geo")
+                register()
             }
 
             else -> Log.i(TAG, "распределитель не выбран, найдено ${distributors.size}")
@@ -108,10 +108,12 @@ class PushController(private val app: GeoApp) {
         }
     }
 
+    private fun register() = UnifiedPush.register(app, messageForDistributor = app.getString(R.string.app_name))
+
     /** Выбор распределителя из нескольких: диалог даёт сама библиотека. */
     fun pickDistributor(activity: Activity) {
         UnifiedPush.tryUseCurrentOrDefaultDistributor(activity) { ok ->
-            if (ok) UnifiedPush.register(app, messageForDistributor = "Matrix Geo")
+            if (ok) register()
             refreshDistributors()
         }
     }
@@ -133,7 +135,7 @@ class PushController(private val app: GeoApp) {
      */
     fun onNewEndpoint(url: String) {
         Log.i(TAG, if (url == _state.value.endpoint) "адрес UnifiedPush прежний" else "новый адрес UnifiedPush")
-        prefs.edit().putString("endpoint", url).apply()
+        prefs.edit { putString("endpoint", url) }
         _state.update { it.copy(endpoint = url, error = null) }
         app.scope.launch { registerPusher(url) }
     }
@@ -145,7 +147,10 @@ class PushController(private val app: GeoApp) {
 
     fun onUnregistered() {
         val endpoint = _state.value.endpoint
-        prefs.edit().remove("endpoint").remove("pusher_for").apply()
+        prefs.edit {
+            remove("endpoint")
+            remove("pusher_for")
+        }
         _state.update { it.copy(endpoint = null, pusherFor = null) }
         if (endpoint != null) {
             app.scope.launch { deletePusherQuietly(endpoint) }
@@ -158,9 +163,7 @@ class PushController(private val app: GeoApp) {
      * процесс, разбуженный push в Doze, засыпает посреди запроса.
      */
     fun onMessage(content: ByteArray) {
-        val eventId = runCatching {
-            JSONObject(String(content)).optJSONObject("notification")?.optString("event_id")
-        }.getOrNull()
+        val eventId = jsonOrNull(String(content))?.optJSONObject("notification")?.optString("event_id")
         Log.i(TAG, "push о событии $eventId")
         if (!eventId.isNullOrEmpty()) app.observer.onPushed(eventId)
         _state.update { it.copy(lastPushAt = System.currentTimeMillis(), pushes = it.pushes + 1) }
@@ -180,7 +183,7 @@ class PushController(private val app: GeoApp) {
         val endpoint = _state.value.endpoint ?: return
         deletePusherQuietly(endpoint)
         UnifiedPush.unregister(app)
-        prefs.edit().clear().apply()
+        prefs.edit { clear() }
         _state.update { PushState(distributors = it.distributors) }
     }
 
@@ -201,8 +204,8 @@ class PushController(private val app: GeoApp) {
         val gateway = gatewayFor(endpoint)
         try {
             app.matrix.setPusher(endpoint, gateway)
-            prefs.edit().putString("pusher_for", key(p)).putString("gateway", gateway).apply()
-            _state.update { it.copy(pusherFor = key(p), gateway = gateway, error = null) }
+            prefs.edit { putString("pusher_for", key(p)) }
+            _state.update { it.copy(pusherFor = key(p), error = null) }
             Log.i(TAG, "pusher зарегистрирован, шлюз $gateway")
             if (p.role == Role.OBSERVER) {
                 try {
@@ -227,7 +230,7 @@ class PushController(private val app: GeoApp) {
 
         private fun key(p: Profile) = "${p.userId}|${p.deviceId}"
 
-        fun gatewayFor(endpoint: String): String {
+        private fun gatewayFor(endpoint: String): String {
             val u = Uri.parse(endpoint)
             return "${u.scheme}://${u.encodedAuthority}/_matrix/push/v1/notify"
         }

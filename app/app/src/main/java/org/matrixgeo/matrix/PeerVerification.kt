@@ -48,7 +48,7 @@ class PeerVerification(private val scope: CoroutineScope, private val transport:
     sealed interface Step {
         data object Idle : Step
         data object Requested : Step
-        data class Incoming(val sender: String, val flowId: String, val deviceId: String) : Step
+        data class Incoming(val sender: String, val flowId: String) : Step
         data object Accepted : Step
         data class Emojis(val items: List<Pair<String, String>>) : Step
         data class ShowingCode(val uri: String, val until: Long) : Step
@@ -274,7 +274,7 @@ class PeerVerification(private val scope: CoroutineScope, private val transport:
                 Log.i(TAG, "запрос сверки от ${details.senderProfile.userId} пропущен")
                 return
             }
-            val incoming = Step.Incoming(details.senderProfile.userId, details.flowId, details.deviceId)
+            val incoming = Step.Incoming(details.senderProfile.userId, details.flowId)
             // Пока показан код, запрос от собеседника принимается без кнопки: его
             // подлинность всё равно решит подпись эмодзи секретом из кода.
             if (activePairing() != null) {
@@ -338,7 +338,7 @@ class PeerVerification(private val scope: CoroutineScope, private val transport:
 
     companion object {
         private const val TAG = "PeerVerification"
-        const val CODE_TTL_MS = 10 * 60_000L
+        private const val CODE_TTL_MS = 10 * 60_000L
 
         // Описания эмодзи из таблицы SAS спецификации, у обоих устройств одинаковые.
         private fun sasString(data: SessionVerificationData.Emojis) =

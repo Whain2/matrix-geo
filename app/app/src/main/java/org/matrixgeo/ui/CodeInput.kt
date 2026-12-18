@@ -3,7 +3,6 @@ package org.matrixgeo.ui
 import android.Manifest
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -32,21 +31,22 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.core.content.ContextCompat
 import org.matrixgeo.R
+import org.matrixgeo.hasPermission
 import org.matrixgeo.matrix.PairingCode
 
 /**
  * Ввод кода связывания: сканером QR с экрана собеседника или текстом, который
  * собеседник прислал через мессенджер. Разрешение на камеру спрашивается по
  * нажатию, а не заранее.
+ *
+ * @param buttons кнопки открытия сканера и ввода: на экране входа это строка
+ * кнопок, в настройках пункты панели проверки шифрования. Диалоги и состояние общие.
  */
 @Composable
 fun CodeInput(
     onCode: (PairingCode) -> Unit,
     enabled: Boolean = true,
-    // Кнопки открытия сканера и ввода: на экране входа это строка кнопок, в
-    // настройках пункты панели проверки шифрования. Диалоги и состояние общие.
     buttons: @Composable (scan: () -> Unit, type: () -> Unit) -> Unit = { scan, type ->
         CodeButtons(scan, type, enabled)
     },
@@ -62,9 +62,11 @@ fun CodeInput(
 
     buttons(
         {
-            val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-                PackageManager.PERMISSION_GRANTED
-            if (granted) scanning = true else askCamera.launch(Manifest.permission.CAMERA)
+            if (context.hasPermission(Manifest.permission.CAMERA)) {
+                scanning = true
+            } else {
+                askCamera.launch(Manifest.permission.CAMERA)
+            }
         },
         { typing = true },
     )

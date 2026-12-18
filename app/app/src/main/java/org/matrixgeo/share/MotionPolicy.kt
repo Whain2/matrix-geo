@@ -81,6 +81,9 @@ class MotionPolicy(
     var mode: Mode = Mode.MOVING
         private set
 
+    /** Через сколько после прошлой точки на стоянке нужна контрольная: по нему служба ставит будильник. */
+    val heartbeatMs: Long get() = cfg.stationaryHeartbeatMs
+
     private var anchor: Fix? = null
     private var lastSent: Fix? = null
     private var forced = false

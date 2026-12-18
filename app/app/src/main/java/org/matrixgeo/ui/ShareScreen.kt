@@ -1,8 +1,6 @@
 package org.matrixgeo.ui
 
 import android.Manifest
-import android.content.Context
-import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -32,24 +30,28 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.matrixgeo.Fmt
-import org.matrixgeo.share.Mode
+import org.matrixgeo.hasPermission
 import org.matrixgeo.share.ShareService
 import org.matrixgeo.share.ShareStatus
 import org.matrixgeo.share.Strategy
 
-private class ShareDuration(val label: String, val ms: Long)
+// У трансляции без срока ms это длина отрезка между продлениями: за сутки
+// beacon_info уходит один раз, а если телефон пропал, наблюдатель увидит конец
+// трансляции не позже чем через сутки.
+private class ShareDuration(val label: String, val ms: Long, val endless: Boolean = false)
 
 private val DURATIONS = listOf(
     ShareDuration("15 мин", 15 * 60_000L),
     ShareDuration("1 ч", 60 * 60_000L),
     ShareDuration("8 ч", 8 * 60 * 60_000L),
-    ShareDuration("24 ч", 24 * 60 * 60_000L),
+    ShareDuration("∞", 24 * 60 * 60_000L, endless = true),
 )
 
 /** Главный экран отправителя: трансляция одной кнопкой и её состояние. */
@@ -64,12 +66,13 @@ fun ShareScreen(vm: MainViewModel, padding: PaddingValues, onOpenSettings: () ->
     var locationDenied by rememberSaveable { mutableStateOf(false) }
     // Разрешение могли выдать в системных настройках, пока экран был скрыт.
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
-        if (hasFineLocation(context)) locationDenied = false
+        if (context.hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)) locationDenied = false
     }
 
     val start = {
         val strategy = if (continuous) Strategy.CONTINUOUS else Strategy.ADAPTIVE
-        vm.startShare(DURATIONS[durationIdx].ms, strategy)
+        val d = DURATIONS[durationIdx]
+        vm.startShare(d.ms, strategy, d.endless)
     }
     val askLocation = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -105,7 +108,12 @@ fun ShareScreen(vm: MainViewModel, padding: PaddingValues, onOpenSettings: () ->
                             selected = durationIdx == i,
                             onClick = { durationIdx = i },
                             shape = SegmentedButtonDefaults.itemShape(index = i, count = DURATIONS.size),
-                        ) { Text(d.label) }
+                        ) {
+                            Text(
+                                d.label,
+                                Modifier.semantics { if (d.endless) contentDescription = "Без срока" },
+                            )
+                        }
                     }
                 }
             }
@@ -125,7 +133,7 @@ fun ShareScreen(vm: MainViewModel, padding: PaddingValues, onOpenSettings: () ->
         } else {
             Button(
                 onClick = {
-                    if (hasFineLocation(context)) {
+                    if (context.hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)) {
                         start()
                     } else {
                         askLocation.launch(
@@ -145,8 +153,9 @@ fun ShareScreen(vm: MainViewModel, padding: PaddingValues, onOpenSettings: () ->
 
 @Composable
 private fun ShareFacts(s: ShareStatus, showQueue: Boolean) {
+    val lastFix = s.lastFix?.let { f -> listOfNotNull(Fmt.clock(f.ts), f.point.accuracyM?.let(Fmt::accuracy)) }
     Column {
-        InfoRow("Последняя точка", s.lastFix?.let { f -> Fmt.clock(f.ts) + accuracy(f.point.accuracyM) } ?: "ещё нет")
+        InfoRow("Последняя точка", lastFix?.joinToString(", ") ?: "ещё нет")
         // Очередь растёт и пустеет с каждой точкой; на экране она нужна, только когда
         // точки не уходят.
         if (showQueue && s.queued > 0) InfoRow("В очереди", s.queued.toString())
@@ -154,22 +163,8 @@ private fun ShareFacts(s: ShareStatus, showQueue: Boolean) {
     }
 }
 
-private fun hasFineLocation(context: Context) =
-    ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
-        PackageManager.PERMISSION_GRANTED
-
 private fun headline(s: ShareStatus) = when {
     s.active -> s.expiresAt?.let { "Идёт до ${Fmt.clock(it)}" } ?: "Идёт"
     s.starting -> "Запуск"
     else -> "Выключена"
 }
-
-/** Режим опроса для раздела Отладка. */
-fun modeName(s: ShareStatus) = when {
-    s.strategy == Strategy.CONTINUOUS -> "опрос раз в 5 с"
-    s.mode == Mode.MOVING -> "движение"
-    s.mode == Mode.STATIONARY -> "стоянка"
-    else -> "запуск"
-}
-
-fun accuracy(m: Double?): String = m?.let { ", ±${it.toInt()}${Fmt.NBSP}м" }.orEmpty()

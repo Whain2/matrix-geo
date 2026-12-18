@@ -11,8 +11,6 @@ object Fmt {
 
     fun time(ms: Long): String = SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(Date(ms))
 
-    fun dateTime(ms: Long): String = SimpleDateFormat("dd.MM HH:mm:ss", Locale.ROOT).format(Date(ms))
-
     /** Часы и минуты, для другого дня с датой: "18:30", "18.12 09:30". */
     fun clock(ms: Long, now: Long = System.currentTimeMillis()): String {
         val day = SimpleDateFormat("yyyyMMdd", Locale.ROOT)
@@ -31,4 +29,8 @@ object Fmt {
     }
 
     fun coords(lat: Double, lon: Double): String = String.format(Locale.ROOT, "%.5f, %.5f", lat, lon)
+
+    fun accuracy(m: Double): String = "±${m.toInt()}${NBSP}м"
+
+    fun battery(percent: Int): String = "$percent$NBSP%"
 }
